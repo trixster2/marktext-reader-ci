@@ -1,0 +1,13 @@
+[package]
+name = "reader-cli"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "CLI reader on top of reader-core"
+
+[[bin]]
+name = "reader"
+path = "src/main.rs"
+
+[dependencies]
+reader-core = { path = "../core" }

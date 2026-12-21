@@ -1,0 +1,45 @@
+// 由 android-env/apps/marktext-reader/sync.sh + gen_themes.py 生成，勿手改。
+// 源（只读）：crates/gui/src/themes.rs，共 33 套，与桌面同一配色。
+#[derive(Clone, Copy)]
+pub struct Theme {
+    pub id: &'static str, pub name: &'static str, pub dark: bool,
+    pub bg: &'static str, pub panel: &'static str, pub text: &'static str,
+    pub muted: &'static str, pub accent: &'static str, pub code_bg: &'static str,
+    pub border: &'static str, pub heading: &'static str, pub selection: &'static str,
+}
+pub const THEMES: &[Theme] = &[
+    Theme { id: "light", name: "Light (Default)", dark: false, bg: "#ffffff", panel: "#f6f8fa", text: "#24292f", muted: "#6e7781", accent: "#0969da", code_bg: "#f6f8fa", border: "#d0d7de", heading: "#24292f", selection: "#b4d7ff" },
+    Theme { id: "ayu-dark", name: "Ayu Dark", dark: true, bg: "#0a0e14", panel: "#070a0e", text: "#b3b1ad", muted: "#787877", accent: "#39bae6", code_bg: "#131721", border: "#131721", heading: "#e6e1cf", selection: "#18212d" },
+    Theme { id: "ayu-light", name: "Ayu Light", dark: false, bg: "#fafafa", panel: "#f5f5f5", text: "#575f66", muted: "#90959a", accent: "#399ee6", code_bg: "#f0f0f0", border: "#dbdbdb", heading: "#575f66", selection: "#dde7ee" },
+    Theme { id: "ayu-mirage", name: "Ayu Mirage", dark: true, bg: "#1f2430", panel: "#1b1f2a", text: "#cbccc6", muted: "#8f9192", accent: "#ffcc66", code_bg: "#272d38", border: "#272d38", heading: "#cccac2", selection: "#303e50" },
+    Theme { id: "catppuccin-latte", name: "Catppuccin Latte", dark: false, bg: "#eff1f5", panel: "#eaedf2", text: "#4c4f69", muted: "#85889a", accent: "#1e66f5", code_bg: "#e6e9ef", border: "#ccd0da", heading: "#4c4f69", selection: "#ced0da" },
+    Theme { id: "catppuccin-mocha", name: "Catppuccin Mocha", dark: true, bg: "#1e1e2e", panel: "#1b1b29", text: "#cdd6f4", muted: "#9096af", accent: "#89b4fa", code_bg: "#313244", border: "#313244", heading: "#cdd6f4", selection: "#414356" },
+    Theme { id: "cyberdream", name: "Cyberdream", dark: true, bg: "#16181a", panel: "#121416", text: "#ffffff", muted: "#adaeaf", accent: "#5ea1ff", code_bg: "#1e2124", border: "#1e2124", heading: "#ffffff", selection: "#282b30" },
+    Theme { id: "dark", name: "Dark", dark: true, bg: "#282828", panel: "#232323", text: "#ffffff", muted: "#b4b4b4", accent: "#409eff", code_bg: "#424344", border: "#363839", heading: "#ffffff", selection: "#3b5168" },
+    Theme { id: "dracula", name: "Dracula", dark: true, bg: "#282a36", panel: "#242631", text: "#f8f8f2", muted: "#afb0b0", accent: "#bd93f9", code_bg: "#44475a", border: "#44475a", heading: "#f8f8f2", selection: "#3e4153" },
+    Theme { id: "everforest-dark", name: "Everforest Dark", dark: true, bg: "#2d353b", panel: "#2a3137", text: "#d3c6aa", muted: "#999383", accent: "#a7c080", code_bg: "#343f44", border: "#343f44", heading: "#d3c6aa", selection: "#3f473f" },
+    Theme { id: "everforest-light", name: "Everforest Light", dark: false, bg: "#fdf6e3", panel: "#f8f3de", text: "#5c6a72", muted: "#949b9a", accent: "#8da101", code_bg: "#f4f0d9", border: "#e2ddc5", heading: "#5c6a72", selection: "#ebe6d1" },
+    Theme { id: "graphite", name: "Graphite", dark: false, bg: "#f7f7f7", panel: "#ececec", text: "#2b3032", muted: "#727677", accent: "#6886aa", code_bg: "#f0f1f3", border: "#e5e5e5", heading: "#2b3032", selection: "#dedede" },
+    Theme { id: "gruvbox-dark", name: "Gruvbox Dark", dark: true, bg: "#282828", panel: "#222424", text: "#ebdbb2", muted: "#a79c82", accent: "#83a598", code_bg: "#3c3836", border: "#3c3836", heading: "#ebdbb2", selection: "#524c46" },
+    Theme { id: "gruvbox-light", name: "Gruvbox Light", dark: false, bg: "#fbf1c7", panel: "#f3e6bc", text: "#3c3836", muted: "#7f7969", accent: "#458588", code_bg: "#ebdbb2", border: "#d9c79c", heading: "#3c3836", selection: "#f1e4ba" },
+    Theme { id: "horizon-dark", name: "Horizon Dark", dark: true, bg: "#1c1e26", panel: "#191b22", text: "#d5d8da", muted: "#94979b", accent: "#e95678", code_bg: "#232530", border: "#232530", heading: "#d5d8da", selection: "#2a2c37" },
+    Theme { id: "kanagawa", name: "Kanagawa", dark: true, bg: "#1f1f28", panel: "#1a1a22", text: "#dcd7ba", muted: "#9a9787", accent: "#7e9cd8", code_bg: "#2a2a37", border: "#2a2a37", heading: "#dcd7ba", selection: "#292f3e" },
+    Theme { id: "material-dark", name: "Material Dark", dark: true, bg: "#34393f", panel: "#282e35", text: "#abb2bf", muted: "#818892", accent: "#f48237", code_bg: "#3f454c", border: "#4f585e", heading: "#abb2bf", selection: "#5d6165" },
+    Theme { id: "monokai-pro", name: "Monokai Pro", dark: true, bg: "#2d2a2e", panel: "#272428", text: "#fcfcfa", muted: "#b4b2b3", accent: "#ffd866", code_bg: "#403e41", border: "#403e41", heading: "#fcfcfa", selection: "#43423b" },
+    Theme { id: "nightfox", name: "Nightfox", dark: true, bg: "#192330", panel: "#161e2a", text: "#cdcecf", muted: "#8e9297", accent: "#719cd6", code_bg: "#212e3f", border: "#212e3f", heading: "#cdcecf", selection: "#273343" },
+    Theme { id: "nord", name: "Nord", dark: true, bg: "#2e3440", panel: "#2b313c", text: "#d8dee9", muted: "#9ca2ae", accent: "#81a1c1", code_bg: "#3b4252", border: "#3b4252", heading: "#eceff4", selection: "#404859" },
+    Theme { id: "one-dark", name: "One Dark", dark: true, bg: "#282c34", panel: "#24282f", text: "#9da5b4", muted: "#747b87", accent: "#4d78cc", code_bg: "#3a3f4b", border: "#363839", heading: "#e2c08d", selection: "#4d78cc" },
+    Theme { id: "oxocarbon-dark", name: "Oxocarbon Dark", dark: true, bg: "#161616", panel: "#111111", text: "#f2f4f8", muted: "#a5a6a9", accent: "#78a9ff", code_bg: "#262626", border: "#262626", heading: "#f2f4f8", selection: "#323232" },
+    Theme { id: "palenight", name: "Palenight", dark: true, bg: "#292d3e", panel: "#252939", text: "#a6accd", muted: "#7a809b", accent: "#82aaff", code_bg: "#32374d", border: "#32374d", heading: "#a6accd", selection: "#464d6d" },
+    Theme { id: "rose-pine-dawn", name: "Rose Pine Dawn", dark: false, bg: "#faf4ed", panel: "#f6eee7", text: "#575279", muted: "#908ba2", accent: "#907aa9", code_bg: "#f2e9e1", border: "#e0d6cd", heading: "#575279", selection: "#f4ebe1" },
+    Theme { id: "rose-pine-moon", name: "Rose Pine Moon", dark: true, bg: "#232136", panel: "#1f1d2f", text: "#e0def4", muted: "#9e9cb2", accent: "#c4a7e7", code_bg: "#2a273f", border: "#2a273f", heading: "#e0def4", selection: "#35314c" },
+    Theme { id: "rose-pine", name: "Rose Pine", dark: true, bg: "#191724", panel: "#161421", text: "#e0def4", muted: "#9a98ab", accent: "#c4a7e7", code_bg: "#1f1d2e", border: "#1f1d2e", heading: "#e0def4", selection: "#232132" },
+    Theme { id: "solarized-dark", name: "Solarized Dark", dark: true, bg: "#002b36", panel: "#00242e", text: "#839496", muted: "#556f74", accent: "#268bd2", code_bg: "#073642", border: "#073642", heading: "#93a1a1", selection: "#063440" },
+    Theme { id: "solarized-light", name: "Solarized Light", dark: false, bg: "#fdf6e3", panel: "#f5efdc", text: "#657b83", muted: "#9aa6a5", accent: "#268bd2", code_bg: "#eee8d5", border: "#dcd6c3", heading: "#586e75", selection: "#f1ebd8" },
+    Theme { id: "synthwave-84", name: "Synthwave 84", dark: true, bg: "#262335", panel: "#221e2f", text: "#ffffff", muted: "#b3b2b8", accent: "#ff7edb", code_bg: "#34294a", border: "#34294a", heading: "#ffffff", selection: "#312844" },
+    Theme { id: "tokyo-night-light", name: "Tokyo Night Light", dark: false, bg: "#d5d6db", panel: "#d0d1d6", text: "#343b58", muted: "#6c7186", accent: "#34548a", code_bg: "#c8c9ce", border: "#b0b1b7", heading: "#343b58", selection: "#bfc4d3" },
+    Theme { id: "tokyo-night-storm", name: "Tokyo Night Storm", dark: true, bg: "#24283b", panel: "#1f2130", text: "#c0caf5", muted: "#8991b4", accent: "#7aa2f7", code_bg: "#1f2335", border: "#1f2335", heading: "#c0caf5", selection: "#313752" },
+    Theme { id: "tokyo-night", name: "Tokyo Night", dark: true, bg: "#1a1b26", panel: "#181822", text: "#c0caf5", muted: "#868dad", accent: "#7aa2f7", code_bg: "#24283b", border: "#24283b", heading: "#c0caf5", selection: "#262a3c" },
+    Theme { id: "ulysses", name: "Ulysses", dark: false, bg: "#f3f3f3", panel: "#f5f5f5", text: "#656565", muted: "#979797", accent: "#0c8bba", code_bg: "#e7eef0", border: "#e5e5e5", heading: "#0c8bba", selection: "#dbdbdb" },
+];
+pub fn theme_index(id: &str) -> Option<usize> { THEMES.iter().position(|t| t.id == id) }

@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/cli", "crates/gui", "crates/android-jni"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+
+# 发布构建：thin LTO + 单 codegen unit 换运行时速度，strip 减体积/启动映射
+# （panic 保持 unwind，不改崩溃语义；opt-level 保持默认 3）
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
