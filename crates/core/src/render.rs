@@ -328,12 +328,14 @@ fn blocks_html(blocks: &[Block], ctx: &mut Ctx, out: &mut String, depth: usize) 
 
 impl Document {
     pub fn to_html(&self) -> String {
-        let mut ctx = Ctx::default();
-        ctx.fn_defs = self
-            .footnotes
-            .iter()
-            .map(|f| (f.id.as_str(), f.children.as_slice()))
-            .collect();
+        let mut ctx = Ctx {
+            fn_defs: self
+                .footnotes
+                .iter()
+                .map(|f| (f.id.as_str(), f.children.as_slice()))
+                .collect(),
+            ..Default::default()
+        };
         // 粗估容量减少扩容拷贝
         let mut s = String::with_capacity(self.blocks.len().saturating_mul(64).min(1 << 24));
         blocks_html(&self.blocks, &mut ctx, &mut s, 0);

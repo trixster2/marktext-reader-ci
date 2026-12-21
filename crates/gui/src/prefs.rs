@@ -213,12 +213,14 @@ mod tests {
     use super::*;
     #[test]
     fn roundtrip() {
-        let mut p = Preferences::default();
-        p.theme_id = "dracula".into();
-        p.font_size = 18.5;
-        p.spellchecker_enabled = false;
-        p.pandoc_path = "/opt/my tools/pandoc".into();
-        p.search_regex = true;
+        let p = Preferences {
+            theme_id: "dracula".into(),
+            font_size: 18.5,
+            spellchecker_enabled: false,
+            pandoc_path: "/opt/my tools/pandoc".into(),
+            search_regex: true,
+            ..Default::default()
+        };
         assert_eq!(Preferences::from_text(&p.to_text()), p);
     }
     #[test]

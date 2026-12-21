@@ -1107,6 +1107,7 @@ impl App {
 
     /// 渲染一个块（所见即所得视图）。返回是否被点击（进入块编辑）。
     fn render_block(&mut self, ui: &mut egui::Ui, block: &Block, base_dir: Option<&Path>) -> bool {
+        let s = strings(self.lang);
         let pal = self.pal();
         let fs = self.font_size;
         let base = InlineStyle {
@@ -1178,9 +1179,9 @@ impl App {
                 }
             }
             Block::CodeBlock { lang, code, .. } => {
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(pal.code_bg)
-                    .rounding(6.0)
+                    .corner_radius(6.0)
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
                         if let Some(l) = lang {
@@ -1215,11 +1216,12 @@ impl App {
                     .clicked();
             }
             Block::MathBlock(m) => {
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(pal.code_bg)
-                    .rounding(6.0)
+                    .corner_radius(6.0)
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
+                        ui.label(RichText::new(s.math).small().color(pal.muted));
                         ui.vertical_centered(|ui| {
                             ui.label(
                                 RichText::new(math_pretty(m))
@@ -1231,20 +1233,18 @@ impl App {
                     });
             }
             Block::Diagram { kind, code } => {
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(pal.code_bg)
-                    .rounding(6.0)
+                    .corner_radius(6.0)
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(kind).small().color(pal.muted));
-                        if kind == "mermaid" && !draw_mermaid(ui, code, pal, fs) {
-                            ui.label(
-                                RichText::new(code)
-                                    .monospace()
-                                    .size(fs * 0.88)
-                                    .color(pal.text),
-                            );
-                        } else if kind != "mermaid" {
+                        ui.label(
+                            RichText::new(format!("{} · {kind}", s.diagram))
+                                .small()
+                                .color(pal.muted),
+                        );
+                        // 非 mermaid 直接显示源码；mermaid 画不出时也回退源码
+                        if kind != "mermaid" || !draw_mermaid(ui, code, pal, fs) {
                             ui.label(
                                 RichText::new(code)
                                     .monospace()
@@ -1274,9 +1274,9 @@ impl App {
                     "TIP" => rgb(63, 185, 80),
                     _ => pal.accent,
                 };
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(pal.panel)
-                    .rounding(6.0)
+                    .corner_radius(6.0)
                     .stroke(egui::Stroke::new(1.0_f32, color))
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
@@ -1817,6 +1817,26 @@ impl App {
         tab.set_source(src, true);
     }
 
+    fn undo_active(&mut self) {
+        let tab = &mut self.tabs[self.active];
+        if let Some(prev) = tab.undo.pop() {
+            tab.redo.push(tab.source.clone());
+            tab.doc = reader_core::parse(&prev);
+            tab.source = prev;
+            tab.dirty = true;
+        }
+    }
+
+    fn redo_active(&mut self) {
+        let tab = &mut self.tabs[self.active];
+        if let Some(next) = tab.redo.pop() {
+            tab.undo.push(tab.source.clone());
+            tab.doc = reader_core::parse(&next);
+            tab.source = next;
+            tab.dirty = true;
+        }
+    }
+
     fn wrap_selection(&mut self, before: &str, after: &str) {
         // 源码模式/块编辑时包裹选中文本的简化版：作用于块编辑框或整篇末尾插入模板
         if self.editing_block.is_some() {
@@ -1937,22 +1957,10 @@ impl eframe::App for App {
             }
         }
         if ctrl_z {
-            let tab = &mut self.tabs[self.active];
-            if let Some(prev) = tab.undo.pop() {
-                tab.redo.push(tab.source.clone());
-                tab.doc = reader_core::parse(&prev);
-                tab.source = prev;
-                tab.dirty = true;
-            }
+            self.undo_active();
         }
         if ctrl_y {
-            let tab = &mut self.tabs[self.active];
-            if let Some(next) = tab.redo.pop() {
-                tab.undo.push(tab.source.clone());
-                tab.doc = reader_core::parse(&next);
-                tab.source = next;
-                tab.dirty = true;
-            }
+            self.redo_active();
         }
 
         // 顶栏菜单
@@ -2052,6 +2060,15 @@ impl eframe::App for App {
                     }
                 });
                 ui.menu_button(s.edit, |ui| {
+                    if ui.button(s.undo).clicked() {
+                        self.undo_active();
+                        ui.close();
+                    }
+                    if ui.button(s.redo).clicked() {
+                        self.redo_active();
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui.button(s.spell_panel).clicked() {
                         self.show_spell_panel = true;
                         ui.close();
@@ -2773,9 +2790,11 @@ impl eframe::App for App {
             egui::TopBottomPanel::top("findbar").show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(s.find);
-                    ui.text_edit_singleline(&mut self.find_text);
+                    ui.add(egui::TextEdit::singleline(&mut self.find_text).hint_text(s.search_ph));
                     ui.label(s.replace);
-                    ui.text_edit_singleline(&mut self.replace_text);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.replace_text).hint_text(s.replace_ph),
+                    );
                     ui.checkbox(&mut self.case_sensitive, s.case_sensitive);
                     ui.checkbox(&mut self.search_whole_word, s.whole_word);
                     ui.checkbox(&mut self.search_regex, s.regex);

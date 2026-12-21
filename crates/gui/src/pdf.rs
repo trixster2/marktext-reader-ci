@@ -77,17 +77,9 @@ pub struct PdfTheme {
     pub border: Rgb,
 }
 
-const fn theme(
-    name: &'static str,
-    dark: bool,
-    bg: (u8, u8, u8),
-    panel: (u8, u8, u8),
-    text: (u8, u8, u8),
-    muted: (u8, u8, u8),
-    accent: (u8, u8, u8),
-    code_bg: (u8, u8, u8),
-    border: (u8, u8, u8),
-) -> PdfTheme {
+/// colors 顺序：bg / panel / text / muted / accent / code_bg / border。
+const fn theme(name: &'static str, dark: bool, colors: [(u8, u8, u8); 7]) -> PdfTheme {
+    let [bg, panel, text, muted, accent, code_bg, border] = colors;
     PdfTheme {
         name,
         dark,
@@ -106,134 +98,158 @@ const THEMES: &[PdfTheme] = &[
     theme(
         "Light",
         false,
-        (255, 255, 255),
-        (246, 248, 250),
-        (36, 41, 47),
-        (110, 119, 129),
-        (9, 105, 218),
-        (246, 248, 250),
-        (208, 215, 222),
+        [
+            (255, 255, 255),
+            (246, 248, 250),
+            (36, 41, 47),
+            (110, 119, 129),
+            (9, 105, 218),
+            (246, 248, 250),
+            (208, 215, 222),
+        ],
     ),
     theme(
         "Dark",
         true,
-        (30, 30, 30),
-        (37, 37, 38),
-        (212, 212, 212),
-        (140, 140, 140),
-        (86, 156, 214),
-        (45, 45, 45),
-        (60, 60, 60),
+        [
+            (30, 30, 30),
+            (37, 37, 38),
+            (212, 212, 212),
+            (140, 140, 140),
+            (86, 156, 214),
+            (45, 45, 45),
+            (60, 60, 60),
+        ],
     ),
     theme(
         "One Dark",
         true,
-        (40, 44, 52),
-        (33, 37, 43),
-        (171, 178, 191),
-        (124, 132, 145),
-        (97, 175, 239),
-        (33, 37, 43),
-        (60, 66, 76),
+        [
+            (40, 44, 52),
+            (33, 37, 43),
+            (171, 178, 191),
+            (124, 132, 145),
+            (97, 175, 239),
+            (33, 37, 43),
+            (60, 66, 76),
+        ],
     ),
     theme(
         "Dracula",
         true,
-        (40, 42, 54),
-        (33, 34, 44),
-        (248, 248, 242),
-        (150, 152, 170),
-        (189, 147, 249),
-        (33, 34, 44),
-        (68, 71, 90),
+        [
+            (40, 42, 54),
+            (33, 34, 44),
+            (248, 248, 242),
+            (150, 152, 170),
+            (189, 147, 249),
+            (33, 34, 44),
+            (68, 71, 90),
+        ],
     ),
     theme(
         "Solarized Light",
         false,
-        (253, 246, 227),
-        (238, 232, 213),
-        (101, 123, 131),
-        (147, 161, 161),
-        (38, 139, 210),
-        (238, 232, 213),
-        (211, 205, 183),
+        [
+            (253, 246, 227),
+            (238, 232, 213),
+            (101, 123, 131),
+            (147, 161, 161),
+            (38, 139, 210),
+            (238, 232, 213),
+            (211, 205, 183),
+        ],
     ),
     theme(
         "Solarized Dark",
         true,
-        (0, 43, 54),
-        (7, 54, 66),
-        (131, 148, 150),
-        (101, 123, 131),
-        (38, 139, 210),
-        (7, 54, 66),
-        (14, 74, 90),
+        [
+            (0, 43, 54),
+            (7, 54, 66),
+            (131, 148, 150),
+            (101, 123, 131),
+            (38, 139, 210),
+            (7, 54, 66),
+            (14, 74, 90),
+        ],
     ),
     theme(
         "Nord",
         true,
-        (46, 52, 64),
-        (59, 66, 82),
-        (216, 222, 233),
-        (150, 160, 178),
-        (136, 192, 208),
-        (59, 66, 82),
-        (76, 86, 106),
+        [
+            (46, 52, 64),
+            (59, 66, 82),
+            (216, 222, 233),
+            (150, 160, 178),
+            (136, 192, 208),
+            (59, 66, 82),
+            (76, 86, 106),
+        ],
     ),
     theme(
         "Gruvbox Dark",
         true,
-        (40, 40, 40),
-        (50, 48, 47),
-        (235, 219, 178),
-        (168, 153, 132),
-        (250, 189, 47),
-        (50, 48, 47),
-        (80, 73, 69),
+        [
+            (40, 40, 40),
+            (50, 48, 47),
+            (235, 219, 178),
+            (168, 153, 132),
+            (250, 189, 47),
+            (50, 48, 47),
+            (80, 73, 69),
+        ],
     ),
     theme(
         "Catppuccin Latte",
         false,
-        (239, 241, 245),
-        (230, 233, 239),
-        (76, 79, 105),
-        (140, 143, 161),
-        (30, 102, 245),
-        (230, 233, 239),
-        (204, 208, 218),
+        [
+            (239, 241, 245),
+            (230, 233, 239),
+            (76, 79, 105),
+            (140, 143, 161),
+            (30, 102, 245),
+            (230, 233, 239),
+            (204, 208, 218),
+        ],
     ),
     theme(
         "Catppuccin Mocha",
         true,
-        (30, 30, 46),
-        (24, 24, 37),
-        (205, 214, 244),
-        (147, 153, 178),
-        (137, 180, 250),
-        (24, 24, 37),
-        (69, 71, 90),
+        [
+            (30, 30, 46),
+            (24, 24, 37),
+            (205, 214, 244),
+            (147, 153, 178),
+            (137, 180, 250),
+            (24, 24, 37),
+            (69, 71, 90),
+        ],
     ),
     theme(
         "Tokyo Night",
         true,
-        (26, 27, 38),
-        (22, 22, 30),
-        (192, 202, 245),
-        (130, 140, 180),
-        (122, 162, 247),
-        (22, 22, 30),
-        (52, 54, 80),
+        [
+            (26, 27, 38),
+            (22, 22, 30),
+            (192, 202, 245),
+            (130, 140, 180),
+            (122, 162, 247),
+            (22, 22, 30),
+            (52, 54, 80),
+        ],
     ),
     theme(
         "Ulysses Light",
         false,
-        (253, 253, 253),
-        (245, 245, 245),
-        (51, 51, 51),
-        (150, 150, 150),
-        (0, 122, 255),
-        (245, 245, 245),
-        (225, 225, 225),
+        [
+            (253, 253, 253),
+            (245, 245, 245),
+            (51, 51, 51),
+            (150, 150, 150),
+            (0, 122, 255),
+            (245, 245, 245),
+            (225, 225, 225),
+        ],
     ),
 ];
 
@@ -242,10 +258,12 @@ impl PdfTheme {
     #[allow(dead_code)] // GUI 接入主题时用
     pub const DARK: PdfTheme = THEMES[1];
     /// 全部内置主题（与 GUI 主题菜单同序）。
+    #[allow(dead_code)] // GUI 接入主题选择时用；现仅测试覆盖
     pub fn all() -> &'static [PdfTheme] {
         THEMES
     }
     /// 按 GUI 主题名查表，如 "Dracula"、"Solarized Light"。
+    #[allow(dead_code)] // GUI 接入主题选择时用；现仅测试覆盖
     pub fn by_name(name: &str) -> Option<PdfTheme> {
         THEMES.iter().find(|t| t.name == name).copied()
     }
@@ -1452,8 +1470,7 @@ impl<'a> Builder<'a> {
                     });
                 }
                 // 竖线 + 底线（顶线只在表头画，跨页重复表头时自带）
-                for i in 0..=cols {
-                    let x = if i < cols { xs[i] } else { ctx.indent + avail };
+                for x in xs.iter().copied().chain([ctx.indent + avail]) {
                     ops.push(Op::Line {
                         x1: x,
                         y1: 0.0,
@@ -1719,15 +1736,14 @@ impl<'a> Builder<'a> {
         }
         let th = self.theme;
         let ctx = Ctx::root();
-        let mut ops = Vec::new();
-        ops.push(Op::Line {
+        let ops = vec![Op::Line {
             x1: 0.0,
             y1: 8.0,
             x2: self.content_w * 0.35,
             y2: 8.0,
             color: th.border,
             width: 0.9,
-        });
+        }];
         self.items
             .push(Item::new(vec![Unit { height: 16.0, ops }], 14.0));
         for (i, def) in doc.footnotes.iter().enumerate() {
@@ -1934,14 +1950,15 @@ fn code_line_runs(code: &str, lang: Option<&str>, th: PdfTheme, size: f32) -> Ve
 }
 
 fn trim_trailing_empty(mut lines: Vec<Vec<Run>>, code: &str) -> Vec<Vec<Run>> {
-    if code.ends_with('\n') && lines.len() > 1
+    if code.ends_with('\n')
+        && lines.len() > 1
         && lines
             .last()
             .map(|l| l.iter().all(|r| r.text.is_empty()))
             .unwrap_or(false)
-        {
-            lines.pop();
-        }
+    {
+        lines.pop();
+    }
     if lines.is_empty() {
         lines.push(vec![]);
     }
@@ -2246,12 +2263,12 @@ fn layout_document(doc: &Document, opts: &PdfOptions) -> Layout {
     {
         let mut mi = 0usize;
         let mut current: Option<String> = None;
-        for p in 0..pages.len() {
+        for (p, page) in pages.iter_mut().enumerate() {
             while mi < marks.len() && marks[mi].page < p {
                 current = Some(marks[mi].title.clone());
                 mi += 1;
             }
-            pages[p].section = current.clone().or_else(|| {
+            page.section = current.clone().or_else(|| {
                 marks
                     .get(mi)
                     .filter(|m| m.page == p)
@@ -2289,11 +2306,14 @@ fn hex_utf16be_bom(s: &str) -> String {
     format!("FEFF{}", hex_utf16(s))
 }
 
+/// 链接热区：x1,y1,x2,y2（PDF 坐标）, uri。
+type LinkRect = (f32, f32, f32, f32, String);
+
 struct Renderer {
     margin: f32,
     code_bg: Rgb,
     used_chars: BTreeSet<char>,
-    links: Vec<(f32, f32, f32, f32, String)>, // x1,y1,x2,y2（PDF 坐标）, uri
+    links: Vec<LinkRect>,
 }
 
 impl Renderer {
@@ -2688,7 +2708,7 @@ fn assemble(opts: &PdfOptions, layout: &Layout) -> Vec<u8> {
 
     // 先渲染每页内容流（顺带收集用字与链接热区）
     let mut page_streams: Vec<String> = Vec::new();
-    let mut page_links: Vec<Vec<(f32, f32, f32, f32, String)>> = Vec::new();
+    let mut page_links: Vec<Vec<LinkRect>> = Vec::new();
     let mut used_chars: BTreeSet<char> = BTreeSet::new();
     for (i, page) in layout.pages.iter().enumerate() {
         let mut r = Renderer {

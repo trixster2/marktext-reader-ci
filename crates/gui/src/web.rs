@@ -437,9 +437,9 @@ fn random_u128() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    
-    
-    ((RandomState::new().hash_one((nanos, std::process::id())) as u128) << 64) | (nanos as u64 as u128)
+
+    ((RandomState::new().hash_one((nanos, std::process::id())) as u128) << 64)
+        | (nanos as u64 as u128)
 }
 
 /// 在 base 下建独立随机私有目录：候选名已被占用（哪怕是符号链接）就换下一个，
