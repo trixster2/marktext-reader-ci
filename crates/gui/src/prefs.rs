@@ -63,20 +63,29 @@ impl Default for Preferences {
 /// > ~/.config。recent.txt / preferences.txt / custom-dictionary.txt 共用。
 pub fn config_dir() -> PathBuf {
     if let Ok(d) = std::env::var("MARKTEXT_READER_CONFIG_DIR") {
-        if !d.is_empty() { return PathBuf::from(d); }
+        if !d.is_empty() {
+            return PathBuf::from(d);
+        }
     }
     if let Ok(d) = std::env::var("XDG_CONFIG_HOME") {
-        if !d.is_empty() { return PathBuf::from(d).join("marktext-reader"); }
+        if !d.is_empty() {
+            return PathBuf::from(d).join("marktext-reader");
+        }
     }
     #[cfg(windows)]
     if let Ok(d) = std::env::var("APPDATA") {
-        if !d.is_empty() { return PathBuf::from(d).join("marktext-reader"); }
+        if !d.is_empty() {
+            return PathBuf::from(d).join("marktext-reader");
+        }
     }
     PathBuf::from(std::env::var("HOME").unwrap_or_default())
-        .join(".config").join("marktext-reader")
+        .join(".config")
+        .join("marktext-reader")
 }
 
-fn esc(s: &str) -> String { s.replace('\\', "\\\\").replace('\n', "\\n") }
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\n', "\\n")
+}
 fn unesc(s: &str) -> String {
     let mut out = String::new();
     let mut chars = s.chars();
@@ -87,7 +96,9 @@ fn unesc(s: &str) -> String {
                 Some(other) => out.push(other),
                 None => out.push('\\'),
             }
-        } else { out.push(c); }
+        } else {
+            out.push(c);
+        }
     }
     out
 }
@@ -103,15 +114,28 @@ impl Preferences {
              focusMode={}\nsourceCodeModeEnabled={}\nspellcheckerEnabled={}\n\
              spellcheckerNoUnderline={}\nspellcheckerLanguage={}\nsearchRegex={}\n\
              searchCaseSensitive={}\nsearchWholeWord={}\nshowPandocConvert={}\npandocPath={}\n",
-            esc(&self.theme_id), b(self.follow_system_theme),
-            esc(&self.light_theme_id), esc(&self.dark_theme_id),
-            esc(&self.language), self.font_size, self.line_height, self.max_width,
-            b(self.auto_save), b(self.show_line_numbers), b(self.show_sidebar),
-            b(self.typewriter), b(self.focus_mode), b(self.source_mode),
-            b(self.spellchecker_enabled), b(self.spellchecker_no_underline),
-            esc(&self.spellchecker_language), b(self.search_regex),
-            b(self.search_case_sensitive), b(self.search_whole_word),
-            b(self.show_pandoc_convert), esc(&self.pandoc_path),
+            esc(&self.theme_id),
+            b(self.follow_system_theme),
+            esc(&self.light_theme_id),
+            esc(&self.dark_theme_id),
+            esc(&self.language),
+            self.font_size,
+            self.line_height,
+            self.max_width,
+            b(self.auto_save),
+            b(self.show_line_numbers),
+            b(self.show_sidebar),
+            b(self.typewriter),
+            b(self.focus_mode),
+            b(self.source_mode),
+            b(self.spellchecker_enabled),
+            b(self.spellchecker_no_underline),
+            esc(&self.spellchecker_language),
+            b(self.search_regex),
+            b(self.search_case_sensitive),
+            b(self.search_whole_word),
+            b(self.show_pandoc_convert),
+            esc(&self.pandoc_path),
         )
     }
 
@@ -119,8 +143,12 @@ impl Preferences {
         let mut p = Self::default();
         for line in text.lines() {
             let line = line.trim();
-            if line.is_empty() || line.starts_with('#') { continue; }
-            let Some((k, v)) = line.split_once('=') else { continue };
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
             let (k, v) = (k.trim(), v.trim());
             let bool_v = matches!(v, "true" | "1" | "yes");
             match k {
@@ -129,9 +157,21 @@ impl Preferences {
                 "lightModeTheme" => p.light_theme_id = unesc(v),
                 "darkModeTheme" => p.dark_theme_id = unesc(v),
                 "language" => p.language = unesc(v),
-                "fontSize" => if let Ok(x) = v.parse::<f32>() { p.font_size = x.clamp(11.0, 28.0); },
-                "lineHeight" => if let Ok(x) = v.parse::<f32>() { p.line_height = x.clamp(1.1, 2.2); },
-                "editorLineWidth" => if let Ok(x) = v.parse::<f32>() { p.max_width = x.clamp(520.0, 1400.0); },
+                "fontSize" => {
+                    if let Ok(x) = v.parse::<f32>() {
+                        p.font_size = x.clamp(11.0, 28.0);
+                    }
+                }
+                "lineHeight" => {
+                    if let Ok(x) = v.parse::<f32>() {
+                        p.line_height = x.clamp(1.1, 2.2);
+                    }
+                }
+                "editorLineWidth" => {
+                    if let Ok(x) = v.parse::<f32>() {
+                        p.max_width = x.clamp(520.0, 1400.0);
+                    }
+                }
                 "autoSave" => p.auto_save = bool_v,
                 "codeBlockLineNumbers" => p.show_line_numbers = bool_v,
                 "showSidebar" => p.show_sidebar = bool_v,
@@ -154,7 +194,8 @@ impl Preferences {
 
     pub fn load() -> Self {
         std::fs::read_to_string(config_dir().join("preferences.txt"))
-            .map(|s| Self::from_text(&s)).unwrap_or_default()
+            .map(|s| Self::from_text(&s))
+            .unwrap_or_default()
     }
 
     pub fn save(&self) -> std::io::Result<()> {

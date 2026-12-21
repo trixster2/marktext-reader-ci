@@ -4,14 +4,48 @@
 //!      -> render（HTML / 终端文本，后续可换 GUI 后端）
 //! 另含目录、标题、字数、全文搜索等阅读器基础能力。
 
+pub mod atomic;
 pub mod export;
 pub mod model;
 pub mod parse;
 pub mod render;
 pub mod sanitize;
 
-pub use model::{github_slug, Align, Block, Document, FootnoteDef, FrontMatter, Inline, ListItem, SearchMatch, TocEntry};
-pub use parse::parse;
+pub use atomic::write_atomic;
+pub use model::{
+    github_slug, Align, AstStats, Block, Document, FootnoteDef, FrontMatter, Inline, ListItem,
+    SearchMatch, TocEntry, MAX_AST_DEPTH, MAX_AST_NODES,
+};
+pub use parse::{parse, try_parse, ParseError, DEPTH_LIMIT_MARKER, MAX_NESTING_DEPTH};
+
+/// 全端统一的输入上限（BUG26）：桌面 GUI 打开文件、安卓 JNI guard、
+/// core::open 共用同一常量，勿在各端再写一份 32MB 字面量。
+/// parse 本身不截断（调用方决定拒绝还是提示），但所有入口都应先查。
+pub const MAX_INPUT_BYTES: usize = 32 * 1024 * 1024;
+
+/// 输入大小检查：超限返回可直接展示给用户的原因。
+pub fn check_input_size(len: usize) -> Result<(), String> {
+    if len > MAX_INPUT_BYTES {
+        Err(format!(
+            "文档过大（{:.1} MB，上限 {} MB），已拒绝渲染",
+            len as f64 / 1048576.0,
+            MAX_INPUT_BYTES / 1048576
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// 内容哈希（FNV-1a 64，跨进程稳定）：文件监听判“内容真变了没”用，
+/// mtime 粒度/被保留时单靠 mtime 会漏检或误报（BUG37）。
+pub fn content_hash(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
 
 use std::path::Path;
 
@@ -41,10 +75,23 @@ pub fn decode_bytes_cow(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// 统一文件读取入口（BUG13）：读字节 -> 大小上限 -> decode_bytes
+/// （UTF-8/BOM/UTF-16/GBK 回退）。各端打开/重载/搜索 Markdown 文件
+/// 都走这里，勿再用 read_to_string 写死 UTF-8（GBK 文件会整篇打不开）。
+pub fn read_text_file(path: &Path) -> std::io::Result<String> {
+    // 先查大小再读，避免把几个 GB 的文件整篇读进内存才发现过大
+    let len = std::fs::metadata(path)?.len();
+    check_input_size(len as usize)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let bytes = std::fs::read(path)?;
+    check_input_size(bytes.len())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(decode_bytes(&bytes))
+}
+
 /// 打开一个 Markdown 文件并解析（对应 MarkText 主进程 IO + Muya 导入）
 pub fn open(path: &Path) -> std::io::Result<Document> {
-    let bytes = std::fs::read(path)?;
-    Ok(parse(&decode_bytes_cow(&bytes)))
+    Ok(parse(&read_text_file(path)?))
 }
 
 #[cfg(test)]
@@ -56,13 +103,19 @@ mod tests {
     #[test]
     fn parse_structure() {
         let doc = parse(SAMPLE);
-        assert_eq!(doc.front_matter.as_ref().map(|f| f.text.as_str()), Some("title: 测试"));
+        assert_eq!(
+            doc.front_matter.as_ref().map(|f| f.text.as_str()),
+            Some("title: 测试")
+        );
         assert_eq!(doc.title().as_deref(), Some("标题一"));
         let toc = doc.toc();
         assert_eq!(toc.len(), 2);
         assert_eq!(toc[1].title, "小节");
         assert!(doc.blocks.iter().any(|b| matches!(b, Block::Table { .. })));
-        assert!(doc.blocks.iter().any(|b| matches!(b, Block::CodeBlock { lang: Some(l), .. } if l == "rust")));
+        assert!(doc
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::CodeBlock { lang: Some(l), .. } if l == "rust")));
         assert!(doc.blocks.iter().any(|b| matches!(b, Block::BlockQuote(_))));
         assert!(doc.blocks.iter().any(|b| matches!(b, Block::Rule)));
         // 紧凑列表项内容不能丢
@@ -111,11 +164,20 @@ mod reference_tests {
         let html = doc.to_html();
         assert!(html.contains("id=\"标题-one-1\""), "{html}");
         // 任务列表
-        assert!(html.contains("type=\"checkbox\" disabled checked"), "{html}");
+        assert!(
+            html.contains("type=\"checkbox\" disabled checked"),
+            "{html}"
+        );
         // 表格对齐
-        assert!(html.contains("text-align:left") && html.contains("text-align:right"), "{html}");
+        assert!(
+            html.contains("text-align:left") && html.contains("text-align:right"),
+            "{html}"
+        );
         // GitHub Alert
-        assert!(html.contains("markdown-alert-warning") && html.contains(">Warning<"), "{html}");
+        assert!(
+            html.contains("markdown-alert-warning") && html.contains(">Warning<"),
+            "{html}"
+        );
         // 数学/图表
         assert!(html.contains("class=\"math\""), "{html}");
         assert!(html.contains("class=\"mermaid\""), "{html}");
@@ -130,7 +192,14 @@ mod reference_tests {
         assert_eq!((m[0].block_index, m[0].start), (0, 0));
         // Markdown round-trip 语义
         let md = doc.to_markdown();
-        for needle in ["- [x] 已做", ":---", "---:", "[!WARNING]", "```mermaid", "[^a]: 脚注内容"] {
+        for needle in [
+            "- [x] 已做",
+            ":---",
+            "---:",
+            "[!WARNING]",
+            "```mermaid",
+            "[^a]: 脚注内容",
+        ] {
             assert!(md.contains(needle), "{needle} missing in:\n{md}");
         }
         let doc2 = parse(&md);
@@ -203,7 +272,10 @@ mod stability_tests {
         // UTF-8 / BOM 不受影响
         assert_eq!(decode_bytes("# 标题".as_bytes()), "# 标题");
         assert_eq!(decode_bytes(&[0xEF, 0xBB, 0xBF, b'a']), "a");
-        let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain("# 题".encode_utf16().flat_map(|u| u.to_le_bytes())).collect();
+        let utf16: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain("# 题".encode_utf16().flat_map(|u| u.to_le_bytes()))
+            .collect();
         assert_eq!(decode_bytes(&utf16), "# 题");
         // 随机二进制不报错
         let _ = decode_bytes(&[0xFF, 0x00, 0x81, 0x40, 0xFE]);

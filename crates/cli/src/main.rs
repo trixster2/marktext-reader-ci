@@ -40,8 +40,18 @@ fn main() -> ExitCode {
         },
         None => {
             let mut bytes = Vec::new();
-            if std::io::stdin().read_to_end(&mut bytes).is_err() {
+            // 与文件同一上限：多读 1 字节判超限，不把无界 stdin 全读进内存
+            let limit = reader_core::MAX_INPUT_BYTES as u64 + 1;
+            if std::io::stdin()
+                .take(limit)
+                .read_to_end(&mut bytes)
+                .is_err()
+            {
                 eprintln!("读取 stdin 失败");
+                return ExitCode::FAILURE;
+            }
+            if let Err(e) = reader_core::check_input_size(bytes.len()) {
+                eprintln!("{e}");
                 return ExitCode::FAILURE;
             }
             // 与文件同一解码路径：UTF-8 优先，GBK 回退
@@ -54,7 +64,13 @@ fn main() -> ExitCode {
         "md" => print!("{}", doc.to_markdown()),
         "toc" => {
             for t in doc.toc() {
-                println!("{}{}  (#{}, block {})", "  ".repeat((t.level - 1) as usize), t.title, t.slug, t.block_index);
+                println!(
+                    "{}{}  (#{}, block {})",
+                    "  ".repeat((t.level - 1) as usize),
+                    t.title,
+                    t.slug,
+                    t.block_index
+                );
             }
         }
         "info" => {
@@ -69,9 +85,14 @@ fn main() -> ExitCode {
         "search" => {
             let m = doc.search_matches(&needle, false);
             println!("命中 {} 处:", m.len());
-            for x in m { println!("  block {} [{}..{}]", x.block_index, x.start, x.end); }
+            for x in m {
+                println!("  block {} [{}..{}]", x.block_index, x.start, x.end);
+            }
         }
-        _ => print!("{}", doc.to_text(std::io::IsTerminal::is_terminal(&std::io::stdout()))),
+        _ => print!(
+            "{}",
+            doc.to_text(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+        ),
     }
     ExitCode::SUCCESS
 }

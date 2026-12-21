@@ -7,8 +7,8 @@
 //! 富渲染注入（资源在 APK assets，与桌面 Web 层同版本）、HTML/Markdown/
 //! 纯文本导出、带大小写开关的搜索、扩展文档信息。
 //! 安全：打开不可信 .md 时净化原始 HTML（去 script/iframe/on*/javascript:），
-//! 深嵌套引用在进内核前拦截（内核递归解析的栈溢出防护，见 BENCHMARK），
-//! panic 用 catch_unwind 转成错误页而不是闪退。
+//! 输入大小与 core 共用上限、深嵌套由 core 限深拍平，
+//! 所有 JNI 入口统一 catch_unwind 边界，panic 转错误页/结构化错误而不是闪退。
 
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::jstring;
@@ -31,49 +31,51 @@ fn get_string(env: &mut JNIEnv, s: &JString) -> String {
 }
 
 fn ret_string(env: &mut JNIEnv, s: String) -> jstring {
-    match env.new_string(s) {
-        Ok(v) => v.into_raw(),
-        Err(e) => {
+    // new_string 本身也可能 panic（OOM 等）：边界内兜住，返回 null 而非 abort
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| env.new_string(s)));
+    match r {
+        Ok(Ok(v)) => v.into_raw(),
+        Ok(Err(e)) => {
             eprintln!("reader-jni: new_string failed: {e}");
+            std::ptr::null_mut()
+        }
+        Err(_) => {
+            eprintln!("reader-jni: new_string panicked");
             std::ptr::null_mut()
         }
     }
 }
 
+/// JNI 统一 panic 边界（BUG24）：所有 extern 入口都经此，闭包内
+/// get_string/解析/渲染/搜索的 panic 一律转 fallback 字符串，
+/// 绝不让 unwind 穿过 FFI 边界（那是 UB/abort）。旧版只有部分
+/// 入口套了 guarded，version/themes/decode/search 等裸奔。
+fn jni_string(
+    env: &mut JNIEnv,
+    fallback: String,
+    f: impl FnOnce(&mut JNIEnv) -> String,
+) -> jstring {
+    let out =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(env))).unwrap_or_else(|_| {
+            eprintln!("reader-jni: panic caught at JNI boundary");
+            fallback
+        });
+    ret_string(env, out)
+}
+
 fn esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 // ---------- 输入防护（安卓侧，不动内核） ----------
 
-/// 引用嵌套深度预检：内核 blocks() 递归无深度限制，约 20000 层栈溢出 abort
-/// （BENCHMARK-20261221 实测，12000 层正常）。安卓打开外部文件不可信，
-/// 超过 200 层直接拒绝渲染并明示原因，正常文档远达不到。
-fn nesting_too_deep(md: &str) -> Option<usize> {
-    for line in md.lines() {
-        let mut depth = 0usize;
-        for c in line.chars() {
-            match c {
-                '>' => depth += 1,
-                ' ' | '\t' => {}
-                _ => break,
-            }
-            if depth > 200 {
-                return Some(depth);
-            }
-        }
-    }
-    None
-}
-
+/// 输入防护（BUG26）：大小上限与桌面/core 共用 reader_core::MAX_INPUT_BYTES；
+/// 嵌套深度由 core parse 的 MAX_NESTING_DEPTH 限深拍平（不再栈溢出），
+/// 安卓侧旧的 >200 层拒绝已删除——与桌面行为统一，深引用拍平显示而非报错。
 fn guard(md: &str) -> Result<(), String> {
-    if md.len() > 32 * 1024 * 1024 {
-        return Err(format!("文档过大（{:.1} MB，上限 32 MB），已拒绝渲染", md.len() as f64 / 1048576.0));
-    }
-    if let Some(d) = nesting_too_deep(md) {
-        return Err(format!("引用嵌套过深（>{d} 层，上限 200），为防内核栈溢出已拒绝渲染"));
-    }
-    Ok(())
+    reader_core::check_input_size(md.len())
 }
 
 /// panic 转错误字符串（栈溢出 abort 拦不住，靠上面的深度预检）。
@@ -85,7 +87,9 @@ fn guarded<T>(f: impl FnOnce() -> T) -> Result<T, String> {
 // ---------- HTML 净化（原始 HTML 透传的安卓侧防线） ----------
 
 const DROP_WITH_CONTENT: &[&str] = &["script", "iframe", "object", "noscript", "template"];
-const DROP_TAG_ONLY: &[&str] = &["embed", "form", "base", "meta", "link", "title", "frame", "frameset"];
+const DROP_TAG_ONLY: &[&str] = &[
+    "embed", "form", "base", "meta", "link", "title", "frame", "frameset",
+];
 
 fn sanitize_html(html: &str) -> String {
     // 1) 连内容一起删的危险标签
@@ -93,10 +97,15 @@ fn sanitize_html(html: &str) -> String {
     for tag in DROP_WITH_CONTENT {
         loop {
             let lower = s.to_lowercase();
-            let Some(start) = lower.find(&format!("<{tag}")) else { break };
+            let Some(start) = lower.find(&format!("<{tag}")) else {
+                break;
+            };
             // 确认是标签名边界（<scriptx 不算）
             let after = lower[start + tag.len() + 1..].chars().next();
-            if !matches!(after, Some('>') | Some(' ') | Some('\t') | Some('\n') | Some('/') | None) {
+            if !matches!(
+                after,
+                Some('>') | Some(' ') | Some('\t') | Some('\n') | Some('/') | None
+            ) {
                 break;
             }
             let close = format!("</{tag}>");
@@ -147,7 +156,9 @@ fn clean_tag(tag: &str) -> String {
     }
     let closing = t.starts_with('/');
     let body = t.trim_start_matches('/');
-    let name_end = body.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(body.len());
+    let name_end = body
+        .find(|c: char| c.is_whitespace() || c == '/')
+        .unwrap_or(body.len());
     let name = body[..name_end].to_lowercase();
     if DROP_WITH_CONTENT.contains(&name.as_str()) || DROP_TAG_ONLY.contains(&name.as_str()) {
         return String::new();
@@ -161,8 +172,12 @@ fn clean_tag(tag: &str) -> String {
     let mut out = format!("<{name}");
     let mut i = 0;
     while i < chars.len() {
-        while i < chars.len() && chars[i].is_whitespace() { i += 1; }
-        if i >= chars.len() || chars[i] == '/' { break; }
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() || chars[i] == '/' {
+            break;
+        }
         let a_start = i;
         while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '=' && chars[i] != '/' {
             i += 1;
@@ -171,38 +186,54 @@ fn clean_tag(tag: &str) -> String {
         let attr_l = attr.to_lowercase();
         // 可选 =值
         let mut k = i;
-        while k < chars.len() && chars[k].is_whitespace() { k += 1; }
+        while k < chars.len() && chars[k].is_whitespace() {
+            k += 1;
+        }
         let mut value: Option<String> = None;
         let mut a_end = i;
         if k < chars.len() && chars[k] == '=' {
             k += 1;
-            while k < chars.len() && chars[k].is_whitespace() { k += 1; }
+            while k < chars.len() && chars[k].is_whitespace() {
+                k += 1;
+            }
             if k < chars.len() && (chars[k] == '"' || chars[k] == '\'') {
                 let q = chars[k];
                 let v_start = k + 1;
                 k += 1;
-                while k < chars.len() && chars[k] != q { k += 1; }
+                while k < chars.len() && chars[k] != q {
+                    k += 1;
+                }
                 value = Some(chars[v_start..k].iter().collect());
                 a_end = (k + 1).min(chars.len());
             } else {
                 let v_start = k;
-                while k < chars.len() && !chars[k].is_whitespace() { k += 1; }
+                while k < chars.len() && !chars[k].is_whitespace() {
+                    k += 1;
+                }
                 value = Some(chars[v_start..k].iter().collect());
                 a_end = k;
             }
             i = a_end;
         }
         let drop = (attr_l.starts_with("on") && attr_l.len() > 2)
-            || matches!(attr_l.as_str(), "srcdoc" | "formaction" | "xlink:href" | "ping");
+            || matches!(
+                attr_l.as_str(),
+                "srcdoc" | "formaction" | "xlink:href" | "ping"
+            );
         if drop {
             continue;
         }
-        let is_url = matches!(attr_l.as_str(), "href" | "src" | "action" | "background" | "poster");
+        let is_url = matches!(
+            attr_l.as_str(),
+            "href" | "src" | "action" | "background" | "poster"
+        );
         if is_url {
             if let Some(v) = &value {
                 let vl = v.trim().to_lowercase().replace(['\t', '\n', '\r'], "");
-                if vl.starts_with("javascript:") || vl.starts_with("vbscript:")
-                    || vl.starts_with("data:text/html") {
+                if vl.starts_with("javascript:")
+                    || vl.starts_with("vbscript:")
+                    || vl.starts_with("data:text/html")
+                {
                     out.push_str(&format!(" {attr}=\"#\""));
                     continue;
                 }
@@ -226,7 +257,9 @@ fn clean_tag(tag: &str) -> String {
 // ---------- 主题与页面 ----------
 
 fn theme_at(idx: i32) -> &'static Theme {
-    THEMES.get(idx.clamp(0, THEMES.len() as i32 - 1) as usize).unwrap_or(&THEMES[0])
+    THEMES
+        .get(idx.clamp(0, THEMES.len() as i32 - 1) as usize)
+        .unwrap_or(&THEMES[0])
 }
 
 /// v1 四主题下标 -> v2 主题 id（浅/深/护眼米黄/Nord 冷灰）
@@ -243,7 +276,11 @@ fn legacy_theme(idx: i32) -> usize {
 fn theme_css(t: &Theme, font_pct: i32, line_pct: i32, flags: i32) -> String {
     let fs = (17.0 * font_pct.clamp(70, 160) as f32 / 100.0).round();
     let lh = line_pct.clamp(110, 220) as f32 / 100.0;
-    let pad_v = if flags & FLAG_TYPEWRITER != 0 { "38vh" } else { "18px" };
+    let pad_v = if flags & FLAG_TYPEWRITER != 0 {
+        "38vh"
+    } else {
+        "18px"
+    };
     format!(
         "*{{box-sizing:border-box}}html{{-webkit-text-size-adjust:100%}}\
          body{{margin:0;padding:{pad_v} 20px 96px;background:{bg};color:{text};\
@@ -380,7 +417,10 @@ fn error_page(msg: &str, theme: i32, font_pct: i32) -> String {
     page(
         "无法渲染",
         &theme_css(t, font_pct, 160, 0),
-        &format!("<div class=\"reader-error\"><h2>无法渲染本文档</h2><p>{}</p></div>", esc(msg)),
+        &format!(
+            "<div class=\"reader-error\"><h2>无法渲染本文档</h2><p>{}</p></div>",
+            esc(msg)
+        ),
         "",
     )
 }
@@ -397,8 +437,17 @@ fn render_page(md: &str, theme: i32, font_pct: i32, line_pct: i32, flags: i32) -
         if flags & FLAG_LINE_NUMBERS != 0 {
             body = add_line_numbers(&body);
         }
-        let extra = if flags & FLAG_RICH != 0 { rich_assets(&body, t) } else { String::new() };
-        page(&title, &theme_css(t, font_pct, line_pct, flags), &body, &extra)
+        let extra = if flags & FLAG_RICH != 0 {
+            rich_assets(&body, t)
+        } else {
+            String::new()
+        };
+        page(
+            &title,
+            &theme_css(t, font_pct, line_pct, flags),
+            &body,
+            &extra,
+        )
     });
     result.unwrap_or_else(|e| error_page(&e, theme, font_pct))
 }
@@ -414,73 +463,130 @@ macro_rules! jni_str {
     ($name:ident, $body:expr) => {
         #[no_mangle]
         pub extern "system" fn $name(mut env: JNIEnv, _class: JClass, md: JString) -> jstring {
-            let src = get_string(&mut env, &md);
-            let f: &dyn Fn(&str) -> String = &$body;
-            ret_string(&mut env, f(&src))
+            jni_string(
+                &mut env,
+                "ERROR\t内核异常（panic 已拦截）".into(),
+                |env| {
+                    let src = get_string(env, &md);
+                    let f: &dyn Fn(&str) -> String = &$body;
+                    f(&src)
+                },
+            )
         }
     };
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_marktext_reader_NativeCore_version(
-    mut env: JNIEnv, _class: JClass,
+    mut env: JNIEnv,
+    _class: JClass,
 ) -> jstring {
-    ret_string(&mut env, format!(
-        "reader-core (Rust) jni-api 2 / android-jni {} / themes {}",
-        env!("CARGO_PKG_VERSION"), THEMES.len()))
+    jni_string(
+        &mut env,
+        "ERROR\t内核异常（panic 已拦截）".into(),
+        |_| {
+            format!(
+                "reader-core (Rust) jni-api 2 / android-jni {} / themes {}",
+                env!("CARGO_PKG_VERSION"),
+                THEMES.len()
+            )
+        },
+    )
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_marktext_reader_NativeCore_themes(
-    mut env: JNIEnv, _class: JClass,
+    mut env: JNIEnv,
+    _class: JClass,
 ) -> jstring {
-    let mut out = String::new();
-    for t in THEMES {
-        out.push_str(&format!("{}\t{}\t{}\n", t.id, t.name, if t.dark { 1 } else { 0 }));
-    }
-    ret_string(&mut env, out)
+    jni_string(
+        &mut env,
+        "ERROR\t内核异常（panic 已拦截）".into(),
+        |_| {
+            let mut out = String::new();
+            for t in THEMES {
+                out.push_str(&format!(
+                    "{}\t{}\t{}\n",
+                    t.id,
+                    t.name,
+                    if t.dark { 1 } else { 0 }
+                ));
+            }
+            out
+        },
+    )
 }
 
 /// 文件字节 -> 文本：走内核 decode_bytes（UTF-8/BOM/UTF-16/GBK 回退，
 /// 对齐桌面 encoding 支持；Java 侧只读字节，不再写死 UTF-8）。
 #[no_mangle]
 pub extern "system" fn Java_com_marktext_reader_NativeCore_decode(
-    mut env: JNIEnv, _class: JClass, bytes: JByteArray,
+    mut env: JNIEnv,
+    _class: JClass,
+    bytes: JByteArray,
 ) -> jstring {
-    let raw = match env.convert_byte_array(&bytes) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("reader-jni: convert_byte_array failed: {e}");
-            Vec::new()
-        }
-    };
-    ret_string(&mut env, reader_core::decode_bytes(&raw))
+    jni_string(&mut env, String::new(), |env| {
+        let raw = match env.convert_byte_array(&bytes) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("reader-jni: convert_byte_array failed: {e}");
+                Vec::new()
+            }
+        };
+        reader_core::decode_bytes(&raw)
+    })
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_marktext_reader_NativeCore_render(
-    mut env: JNIEnv, _class: JClass, md: JString, theme: i32, font_pct: i32,
+    mut env: JNIEnv,
+    _class: JClass,
+    md: JString,
+    theme: i32,
+    font_pct: i32,
 ) -> jstring {
-    let src = get_string(&mut env, &md);
-    ret_string(&mut env, render_page(&src, legacy_theme(theme) as i32, font_pct, 178, FLAG_RICH))
+    let fallback = error_page(
+        "内核异常（panic 已拦截）",
+        legacy_theme(theme) as i32,
+        font_pct,
+    );
+    jni_string(&mut env, fallback, |env| {
+        let src = get_string(env, &md);
+        render_page(&src, legacy_theme(theme) as i32, font_pct, 178, FLAG_RICH)
+    })
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_marktext_reader_NativeCore_renderEx(
-    mut env: JNIEnv, _class: JClass, md: JString,
-    theme: i32, font_pct: i32, line_pct: i32, flags: i32,
+    mut env: JNIEnv,
+    _class: JClass,
+    md: JString,
+    theme: i32,
+    font_pct: i32,
+    line_pct: i32,
+    flags: i32,
 ) -> jstring {
-    let src = get_string(&mut env, &md);
-    ret_string(&mut env, render_page(&src, theme, font_pct, line_pct, flags))
+    let fallback = error_page("内核异常（panic 已拦截）", theme, font_pct);
+    jni_string(&mut env, fallback, |env| {
+        let src = get_string(env, &md);
+        render_page(&src, theme, font_pct, line_pct, flags)
+    })
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_marktext_reader_NativeCore_exportHtml(
-    mut env: JNIEnv, _class: JClass, md: JString, theme: i32, font_pct: i32,
+    mut env: JNIEnv,
+    _class: JClass,
+    md: JString,
+    theme: i32,
+    font_pct: i32,
 ) -> jstring {
-    let src = get_string(&mut env, &md);
-    // 导出为独立文件：不引用 APK assets，公式/图表保留源码文本
-    ret_string(&mut env, render_page(&src, theme, font_pct, 170, 0))
+    let fallback = error_page("内核异常（panic 已拦截）", theme, font_pct);
+    jni_string(&mut env, fallback, |env| {
+        let src = get_string(env, &md);
+        // 导出为独立文件：不引用 APK assets，公式/图表保留源码文本
+        render_page(&src, theme, font_pct, 170, 0)
+    })
 }
 
 jni_str!(Java_com_marktext_reader_NativeCore_toc, |md: &str| {
@@ -488,8 +594,12 @@ jni_str!(Java_com_marktext_reader_NativeCore_toc, |md: &str| {
         Ok(doc) => {
             let mut out = String::new();
             for t in doc.toc() {
-                out.push_str(&format!("{}\t{}\t{}\n", t.level, t.slug,
-                    t.title.replace(['\t', '\n'], " ")));
+                out.push_str(&format!(
+                    "{}\t{}\t{}\n",
+                    t.level,
+                    t.slug,
+                    t.title.replace(['\t', '\n'], " ")
+                ));
             }
             out
         }
@@ -500,7 +610,9 @@ jni_str!(Java_com_marktext_reader_NativeCore_toc, |md: &str| {
 jni_str!(Java_com_marktext_reader_NativeCore_info, |md: &str| {
     match doc_or_err(md) {
         Ok(doc) => {
-            let title = doc.title().unwrap_or_else(|| "未命名文档".into())
+            let title = doc
+                .title()
+                .unwrap_or_else(|| "未命名文档".into())
                 .replace(['\t', '\n'], " ");
             format!("{}\t{}\t{}", title, doc.word_count(), doc.blocks.len())
         }
@@ -512,56 +624,100 @@ jni_str!(Java_com_marktext_reader_NativeCore_info, |md: &str| {
 jni_str!(Java_com_marktext_reader_NativeCore_infoEx, |md: &str| {
     match doc_or_err(md) {
         Ok(doc) => {
-            let title = doc.title().unwrap_or_else(|| "未命名文档".into())
+            let title = doc
+                .title()
+                .unwrap_or_else(|| "未命名文档".into())
                 .replace(['\t', '\n'], " ");
             let chars = md.chars().filter(|c| !c.is_whitespace()).count();
-            format!("{}\t{}\t{}\t{}\t{}\t{}", title, doc.word_count(),
-                doc.blocks.len(), chars, doc.toc().len(), doc.footnotes.len())
+            format!(
+                "{}\t{}\t{}\t{}\t{}\t{}",
+                title,
+                doc.word_count(),
+                doc.blocks.len(),
+                chars,
+                doc.toc().len(),
+                doc.footnotes.len()
+            )
         }
         Err(e) => format!("ERROR\t{e}"),
     }
 });
 
-jni_str!(Java_com_marktext_reader_NativeCore_exportMarkdown, |md: &str| {
-    match doc_or_err(md) {
-        Ok(doc) => guarded(|| doc.to_markdown()).unwrap_or_else(|e| format!("ERROR: {e}")),
-        Err(e) => format!("ERROR: {e}"),
+jni_str!(
+    Java_com_marktext_reader_NativeCore_exportMarkdown,
+    |md: &str| {
+        match doc_or_err(md) {
+            Ok(doc) => guarded(|| doc.to_markdown()).unwrap_or_else(|e| format!("ERROR: {e}")),
+            Err(e) => format!("ERROR: {e}"),
+        }
     }
-});
+);
 
-jni_str!(Java_com_marktext_reader_NativeCore_exportText, |md: &str| {
-    match doc_or_err(md) {
-        Ok(doc) => guarded(|| doc.to_text(false)).unwrap_or_else(|e| format!("ERROR: {e}")),
-        Err(e) => format!("ERROR: {e}"),
+jni_str!(
+    Java_com_marktext_reader_NativeCore_exportText,
+    |md: &str| {
+        match doc_or_err(md) {
+            Ok(doc) => guarded(|| doc.to_text(false)).unwrap_or_else(|e| format!("ERROR: {e}")),
+            Err(e) => format!("ERROR: {e}"),
+        }
     }
-});
+);
+
+/// 搜索结构化返回（BUG25）：成功 "OK\t命中数\t块下标,块下标,..."，
+/// 失败 "ERROR\t错误码\t原因"。旧版 search 失败返回 "0" 与无命中
+/// 不可区分，searchEx 失败与成功同形靠首字段猜。
+fn search_result(md: &str, query: &str, case_sensitive: bool, with_blocks: bool) -> String {
+    if let Err(e) = reader_core::check_input_size(md.len()) {
+        return format!("ERROR\tinput_too_large\t{e}");
+    }
+    match guarded(|| {
+        let doc = reader_core::parse(md);
+        doc.search_matches(query, case_sensitive)
+    }) {
+        Ok(m) if with_blocks => {
+            let blocks: Vec<String> = m.iter().map(|x| x.block_index.to_string()).collect();
+            format!("OK\t{}\t{}", m.len(), blocks.join(","))
+        }
+        Ok(m) => format!("OK\t{}", m.len()),
+        Err(e) => format!("ERROR\tpanic\t{e}"),
+    }
+}
 
 #[no_mangle]
 pub extern "system" fn Java_com_marktext_reader_NativeCore_search(
-    mut env: JNIEnv, _class: JClass, md: JString, query: JString,
+    mut env: JNIEnv,
+    _class: JClass,
+    md: JString,
+    query: JString,
 ) -> jstring {
-    let src = get_string(&mut env, &md);
-    let q = get_string(&mut env, &query);
-    let n = doc_or_err(&src).map(|d| d.search_matches(&q, false).len()).unwrap_or(0);
-    ret_string(&mut env, n.to_string())
+    jni_string(
+        &mut env,
+        "ERROR\tpanic\t内核异常（panic 已拦截）".into(),
+        |env| {
+            let src = get_string(env, &md);
+            let q = get_string(env, &query);
+            search_result(&src, &q, false, false)
+        },
+    )
 }
 
-/// 返回 "命中数\t块下标,块下标,..."（每处命中一个块下标）
 #[no_mangle]
 pub extern "system" fn Java_com_marktext_reader_NativeCore_searchEx(
-    mut env: JNIEnv, _class: JClass, md: JString, query: JString, case_sensitive: i32,
+    mut env: JNIEnv,
+    _class: JClass,
+    md: JString,
+    query: JString,
+    case_sensitive: i32,
 ) -> jstring {
-    let src = get_string(&mut env, &md);
-    let q = get_string(&mut env, &query);
-    let out = match doc_or_err(&src) {
-        Ok(doc) => {
-            let m = doc.search_matches(&q, case_sensitive != 0);
-            let blocks: Vec<String> = m.iter().map(|x| x.block_index.to_string()).collect();
-            format!("{}\t{}", m.len(), blocks.join(","))
-        }
-        Err(e) => format!("ERROR\t{e}"),
-    };
-    ret_string(&mut env, out)
+    jni_string(
+        &mut env,
+        "ERROR\tpanic\t内核异常（panic 已拦截）".into(),
+        |env| {
+            let src = get_string(env, &md);
+            let q = get_string(env, &query);
+            search_result(&src, &q, case_sensitive != 0, true)
+        },
+    )
 }
 
 #[cfg(test)]
@@ -571,7 +727,13 @@ mod tests {
     #[test]
     fn mobile_page_v2() {
         let nord = theme_index("nord").unwrap() as i32;
-        let html = render_page("# 标题\n\n正文 **粗**\n\n## 小节\n", nord, 110, 160, FLAG_RICH);
+        let html = render_page(
+            "# 标题\n\n正文 **粗**\n\n## 小节\n",
+            nord,
+            110,
+            160,
+            FLAG_RICH,
+        );
         assert!(html.contains("viewport"));
         assert!(html.contains("<h1 id=\"标题\">标题</h1>"));
         assert!(html.contains("#2e3440")); // Nord bg，与桌面 themes.rs 一致
@@ -600,13 +762,27 @@ mod tests {
     }
 
     #[test]
-    fn deep_nesting_rejected_not_crash() {
+    fn deep_nesting_flattened_not_crash() {
+        // core 限深拍平（MAX_NESTING_DEPTH），安卓不再单独拒绝（BUG26）
         let md = format!("{} 深\n", ">".repeat(5000));
         let html = render_page(&md, 0, 100, 160, 0);
-        assert!(html.contains("嵌套过深"), "{html}");
+        assert!(html.contains("深"), "{html}");
+        assert!(!html.contains("无法渲染"), "{html}");
         // 正常引用不受影响
         let ok = render_page("> 引用\n>\n> > 嵌套\n", 0, 100, 160, 0);
         assert!(ok.contains("<blockquote>"), "{ok}");
+    }
+
+    #[test]
+    fn search_structured_result() {
+        assert_eq!(
+            search_result("# 标题\n\n正文标题\n", "标题", false, true),
+            "OK\t2\t0,1"
+        );
+        assert_eq!(search_result("正文\n", "不存在", false, false), "OK\t0");
+        let big = "x".repeat(reader_core::MAX_INPUT_BYTES + 1);
+        let err = search_result(&big, "x", false, true);
+        assert!(err.starts_with("ERROR\tinput_too_large\t"), "{err}");
     }
 
     #[test]

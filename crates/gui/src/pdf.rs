@@ -28,6 +28,12 @@ pub const PAGE_H: f32 = 842.0;
 /// 正文区距页顶 / 页底（给页眉页脚留带）。
 const CONTENT_TOP: f32 = 64.0;
 const CONTENT_BOTTOM: f32 = 58.0;
+/// 资源预算（BUG31）：超限截断并在末页明示，而不是把内存/时间吃满。
+/// 正常长文档（2000 页 ≈ 一部大部头）远在预算内。
+pub const MAX_PDF_PAGES: usize = 2000;
+pub const MAX_PDF_NODES: usize = 200_000;
+pub const MAX_PDF_UNITS: usize = 400_000;
+pub const MAX_PDF_MARKS: usize = 10_000;
 const BODY_SIZE: f32 = 11.5;
 const BODY_LH: f32 = 18.6;
 
@@ -38,9 +44,16 @@ pub struct Rgb(pub u8, pub u8, pub u8);
 
 impl Rgb {
     #[allow(dead_code)] // GUI 接入主题时用
-    pub const fn new(r: u8, g: u8, b: u8) -> Self { Rgb(r, g, b) }
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+        Rgb(r, g, b)
+    }
     fn pdf(self) -> String {
-        format!("{:.3} {:.3} {:.3}", self.0 as f32 / 255.0, self.1 as f32 / 255.0, self.2 as f32 / 255.0)
+        format!(
+            "{:.3} {:.3} {:.3}",
+            self.0 as f32 / 255.0,
+            self.1 as f32 / 255.0,
+            self.2 as f32 / 255.0
+        )
     }
     /// 与另一色按 t（0..1，t 为 other 占比）混合，斑马纹/引用底色用。
     fn blend(self, other: Rgb, t: f32) -> Rgb {
@@ -65,14 +78,23 @@ pub struct PdfTheme {
 }
 
 const fn theme(
-    name: &'static str, dark: bool, bg: (u8, u8, u8), panel: (u8, u8, u8),
-    text: (u8, u8, u8), muted: (u8, u8, u8), accent: (u8, u8, u8),
-    code_bg: (u8, u8, u8), border: (u8, u8, u8),
+    name: &'static str,
+    dark: bool,
+    bg: (u8, u8, u8),
+    panel: (u8, u8, u8),
+    text: (u8, u8, u8),
+    muted: (u8, u8, u8),
+    accent: (u8, u8, u8),
+    code_bg: (u8, u8, u8),
+    border: (u8, u8, u8),
 ) -> PdfTheme {
     PdfTheme {
-        name, dark,
-        bg: Rgb(bg.0, bg.1, bg.2), panel: Rgb(panel.0, panel.1, panel.2),
-        text: Rgb(text.0, text.1, text.2), muted: Rgb(muted.0, muted.1, muted.2),
+        name,
+        dark,
+        bg: Rgb(bg.0, bg.1, bg.2),
+        panel: Rgb(panel.0, panel.1, panel.2),
+        text: Rgb(text.0, text.1, text.2),
+        muted: Rgb(muted.0, muted.1, muted.2),
         accent: Rgb(accent.0, accent.1, accent.2),
         code_bg: Rgb(code_bg.0, code_bg.1, code_bg.2),
         border: Rgb(border.0, border.1, border.2),
@@ -81,18 +103,138 @@ const fn theme(
 
 /// 与 main.rs 的 THEMES 同名同色（改 GUI 主题时两边一起改）。
 const THEMES: &[PdfTheme] = &[
-    theme("Light", false, (255,255,255), (246,248,250), (36,41,47), (110,119,129), (9,105,218), (246,248,250), (208,215,222)),
-    theme("Dark", true, (30,30,30), (37,37,38), (212,212,212), (140,140,140), (86,156,214), (45,45,45), (60,60,60)),
-    theme("One Dark", true, (40,44,52), (33,37,43), (171,178,191), (124,132,145), (97,175,239), (33,37,43), (60,66,76)),
-    theme("Dracula", true, (40,42,54), (33,34,44), (248,248,242), (150,152,170), (189,147,249), (33,34,44), (68,71,90)),
-    theme("Solarized Light", false, (253,246,227), (238,232,213), (101,123,131), (147,161,161), (38,139,210), (238,232,213), (211,205,183)),
-    theme("Solarized Dark", true, (0,43,54), (7,54,66), (131,148,150), (101,123,131), (38,139,210), (7,54,66), (14,74,90)),
-    theme("Nord", true, (46,52,64), (59,66,82), (216,222,233), (150,160,178), (136,192,208), (59,66,82), (76,86,106)),
-    theme("Gruvbox Dark", true, (40,40,40), (50,48,47), (235,219,178), (168,153,132), (250,189,47), (50,48,47), (80,73,69)),
-    theme("Catppuccin Latte", false, (239,241,245), (230,233,239), (76,79,105), (140,143,161), (30,102,245), (230,233,239), (204,208,218)),
-    theme("Catppuccin Mocha", true, (30,30,46), (24,24,37), (205,214,244), (147,153,178), (137,180,250), (24,24,37), (69,71,90)),
-    theme("Tokyo Night", true, (26,27,38), (22,22,30), (192,202,245), (130,140,180), (122,162,247), (22,22,30), (52,54,80)),
-    theme("Ulysses Light", false, (253,253,253), (245,245,245), (51,51,51), (150,150,150), (0,122,255), (245,245,245), (225,225,225)),
+    theme(
+        "Light",
+        false,
+        (255, 255, 255),
+        (246, 248, 250),
+        (36, 41, 47),
+        (110, 119, 129),
+        (9, 105, 218),
+        (246, 248, 250),
+        (208, 215, 222),
+    ),
+    theme(
+        "Dark",
+        true,
+        (30, 30, 30),
+        (37, 37, 38),
+        (212, 212, 212),
+        (140, 140, 140),
+        (86, 156, 214),
+        (45, 45, 45),
+        (60, 60, 60),
+    ),
+    theme(
+        "One Dark",
+        true,
+        (40, 44, 52),
+        (33, 37, 43),
+        (171, 178, 191),
+        (124, 132, 145),
+        (97, 175, 239),
+        (33, 37, 43),
+        (60, 66, 76),
+    ),
+    theme(
+        "Dracula",
+        true,
+        (40, 42, 54),
+        (33, 34, 44),
+        (248, 248, 242),
+        (150, 152, 170),
+        (189, 147, 249),
+        (33, 34, 44),
+        (68, 71, 90),
+    ),
+    theme(
+        "Solarized Light",
+        false,
+        (253, 246, 227),
+        (238, 232, 213),
+        (101, 123, 131),
+        (147, 161, 161),
+        (38, 139, 210),
+        (238, 232, 213),
+        (211, 205, 183),
+    ),
+    theme(
+        "Solarized Dark",
+        true,
+        (0, 43, 54),
+        (7, 54, 66),
+        (131, 148, 150),
+        (101, 123, 131),
+        (38, 139, 210),
+        (7, 54, 66),
+        (14, 74, 90),
+    ),
+    theme(
+        "Nord",
+        true,
+        (46, 52, 64),
+        (59, 66, 82),
+        (216, 222, 233),
+        (150, 160, 178),
+        (136, 192, 208),
+        (59, 66, 82),
+        (76, 86, 106),
+    ),
+    theme(
+        "Gruvbox Dark",
+        true,
+        (40, 40, 40),
+        (50, 48, 47),
+        (235, 219, 178),
+        (168, 153, 132),
+        (250, 189, 47),
+        (50, 48, 47),
+        (80, 73, 69),
+    ),
+    theme(
+        "Catppuccin Latte",
+        false,
+        (239, 241, 245),
+        (230, 233, 239),
+        (76, 79, 105),
+        (140, 143, 161),
+        (30, 102, 245),
+        (230, 233, 239),
+        (204, 208, 218),
+    ),
+    theme(
+        "Catppuccin Mocha",
+        true,
+        (30, 30, 46),
+        (24, 24, 37),
+        (205, 214, 244),
+        (147, 153, 178),
+        (137, 180, 250),
+        (24, 24, 37),
+        (69, 71, 90),
+    ),
+    theme(
+        "Tokyo Night",
+        true,
+        (26, 27, 38),
+        (22, 22, 30),
+        (192, 202, 245),
+        (130, 140, 180),
+        (122, 162, 247),
+        (22, 22, 30),
+        (52, 54, 80),
+    ),
+    theme(
+        "Ulysses Light",
+        false,
+        (253, 253, 253),
+        (245, 245, 245),
+        (51, 51, 51),
+        (150, 150, 150),
+        (0, 122, 255),
+        (245, 245, 245),
+        (225, 225, 225),
+    ),
 ];
 
 impl PdfTheme {
@@ -100,17 +242,36 @@ impl PdfTheme {
     #[allow(dead_code)] // GUI 接入主题时用
     pub const DARK: PdfTheme = THEMES[1];
     /// 全部内置主题（与 GUI 主题菜单同序）。
-    pub fn all() -> &'static [PdfTheme] { THEMES }
+    pub fn all() -> &'static [PdfTheme] {
+        THEMES
+    }
     /// 按 GUI 主题名查表，如 "Dracula"、"Solarized Light"。
     pub fn by_name(name: &str) -> Option<PdfTheme> {
         THEMES.iter().find(|t| t.name == name).copied()
     }
     #[allow(clippy::too_many_arguments, dead_code)] // GUI 接入主题时用
     pub fn from_palette(
-        name: &'static str, dark: bool, bg: Rgb, panel: Rgb, text: Rgb,
-        muted: Rgb, accent: Rgb, code_bg: Rgb, border: Rgb,
+        name: &'static str,
+        dark: bool,
+        bg: Rgb,
+        panel: Rgb,
+        text: Rgb,
+        muted: Rgb,
+        accent: Rgb,
+        code_bg: Rgb,
+        border: Rgb,
     ) -> Self {
-        PdfTheme { name, dark, bg, panel, text, muted, accent, code_bg, border }
+        PdfTheme {
+            name,
+            dark,
+            bg,
+            panel,
+            text,
+            muted,
+            accent,
+            code_bg,
+            border,
+        }
     }
 }
 
@@ -273,20 +434,39 @@ struct Run {
 impl Run {
     fn plain(text: String, size: f32, color: Rgb) -> Self {
         Run {
-            text, size, color, bold: false, italic: false, underline: false,
-            strike: false, code: false, mono: false, rise: 0.0, link: None,
+            text,
+            size,
+            color,
+            bold: false,
+            italic: false,
+            underline: false,
+            strike: false,
+            code: false,
+            mono: false,
+            rise: 0.0,
+            link: None,
         }
     }
-    fn width(&self) -> f32 { text_width(&self.text, self.size, self.mono) }
+    fn width(&self) -> f32 {
+        text_width(&self.text, self.size, self.mono)
+    }
     fn same_style(&self, other: &Run) -> bool {
-        self.size == other.size && self.color == other.color && self.bold == other.bold
-            && self.italic == other.italic && self.underline == other.underline
-            && self.strike == other.strike && self.code == other.code
-            && self.mono == other.mono && self.rise == other.rise && self.link == other.link
+        self.size == other.size
+            && self.color == other.color
+            && self.bold == other.bold
+            && self.italic == other.italic
+            && self.underline == other.underline
+            && self.strike == other.strike
+            && self.code == other.code
+            && self.mono == other.mono
+            && self.rise == other.rise
+            && self.link == other.link
     }
 }
 
-fn runs_width(runs: &[Run]) -> f32 { runs.iter().map(|r| r.width()).sum() }
+fn runs_width(runs: &[Run]) -> f32 {
+    runs.iter().map(|r| r.width()).sum()
+}
 
 #[derive(Debug, Clone)]
 struct Style {
@@ -304,15 +484,30 @@ struct Style {
 impl Style {
     fn new(size: f32, color: Rgb) -> Self {
         Style {
-            size, color, bold: false, italic: false, underline: false,
-            strike: false, code: false, rise: 0.0, link: None,
+            size,
+            color,
+            bold: false,
+            italic: false,
+            underline: false,
+            strike: false,
+            code: false,
+            rise: 0.0,
+            link: None,
         }
     }
     fn run(&self, text: String) -> Run {
         Run {
-            text, size: self.size, color: self.color, bold: self.bold,
-            italic: self.italic, underline: self.underline, strike: self.strike,
-            code: self.code, mono: false, rise: self.rise, link: self.link.clone(),
+            text,
+            size: self.size,
+            color: self.color,
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            strike: self.strike,
+            code: self.code,
+            mono: false,
+            rise: self.rise,
+            link: self.link.clone(),
         }
     }
 }
@@ -322,12 +517,36 @@ struct DocCtx {
     footnotes: HashMap<String, usize>,
 }
 
+/// PDF 链接注释可用的绝对 URI（BUG42）：与 core sanitize 的 scheme
+/// 白名单统一（http/https/mailto/tel/ftp/ftps，大小写不敏感），
+/// 相对路径/#锚点在 PDF 里无目标，不生成注释；含控制符/空格的
+/// dest 直接拒绝，避免写坏 PDF 字符串。旧版只认小写 http/https/mailto，
+/// HTTPS://、tel: 等合法链接被静默丢弃。
+fn pdf_link_uri(dest: &str) -> Option<String> {
+    let d = dest.trim();
+    if d.is_empty() || d.chars().any(|c| (c as u32) <= 0x20) {
+        return None;
+    }
+    if !reader_core::sanitize::is_safe_url(d, false) {
+        return None;
+    }
+    let colon = d.find(':')?;
+    let scheme = d[..colon].to_ascii_lowercase();
+    matches!(
+        scheme.as_str(),
+        "http" | "https" | "mailto" | "tel" | "ftp" | "ftps"
+    )
+    .then(|| d.to_string())
+}
+
 fn inline_runs(inlines: &[Inline], style: &Style, ctx: &DocCtx, out: &mut Vec<Run>) {
     let th = &ctx.theme;
     for inl in inlines {
         match inl {
             Inline::Text(s) => {
-                if !s.is_empty() { out.push(style.run(sanitize(s))); }
+                if !s.is_empty() {
+                    out.push(style.run(sanitize(s)));
+                }
             }
             Inline::Code(s) => {
                 let mut st = style.clone();
@@ -337,50 +556,59 @@ fn inline_runs(inlines: &[Inline], style: &Style, ctx: &DocCtx, out: &mut Vec<Ru
                 out.push(st.run(sanitize(s)));
             }
             Inline::Emph(c) => {
-                let mut st = style.clone(); st.italic = true;
+                let mut st = style.clone();
+                st.italic = true;
                 inline_runs(c, &st, ctx, out);
             }
             Inline::Strong(c) => {
-                let mut st = style.clone(); st.bold = true;
+                let mut st = style.clone();
+                st.bold = true;
                 inline_runs(c, &st, ctx, out);
             }
             Inline::Strike(c) => {
-                let mut st = style.clone(); st.strike = true;
+                let mut st = style.clone();
+                st.strike = true;
                 inline_runs(c, &st, ctx, out);
             }
             Inline::Sup(c) => {
                 let mut st = style.clone();
-                st.size *= 0.72; st.rise += style.size * 0.38;
+                st.size *= 0.72;
+                st.rise += style.size * 0.38;
                 inline_runs(c, &st, ctx, out);
             }
             Inline::Sub(c) => {
                 let mut st = style.clone();
-                st.size *= 0.72; st.rise -= style.size * 0.16;
+                st.size *= 0.72;
+                st.rise -= style.size * 0.16;
                 inline_runs(c, &st, ctx, out);
             }
             Inline::Math(m) => {
-                let mut st = style.clone(); st.italic = true;
+                let mut st = style.clone();
+                st.italic = true;
                 out.push(st.run(sanitize(&crate::highlight::math_pretty(m))));
             }
             Inline::FootnoteRef(id) => {
-                let label = ctx.footnotes.get(id)
-                    .map(|n| format!("[{n}]")).unwrap_or_else(|| format!("[{id}]"));
+                let label = ctx
+                    .footnotes
+                    .get(id)
+                    .map(|n| format!("[{n}]"))
+                    .unwrap_or_else(|| format!("[{id}]"));
                 let mut st = style.clone();
-                st.size *= 0.72; st.rise += style.size * 0.38; st.color = th.accent;
+                st.size *= 0.72;
+                st.rise += style.size * 0.38;
+                st.color = th.accent;
                 out.push(st.run(label));
             }
             Inline::Link { dest, children, .. } => {
                 let mut st = style.clone();
                 st.color = th.accent;
                 st.underline = true;
-                if dest.starts_with("http://") || dest.starts_with("https://")
-                    || dest.starts_with("mailto:") {
-                    st.link = Some(dest.clone());
-                }
+                st.link = pdf_link_uri(dest);
                 inline_runs(children, &st, ctx, out);
             }
             Inline::Image { alt, .. } => {
-                let mut st = style.clone(); st.color = th.muted;
+                let mut st = style.clone();
+                st.color = th.muted;
                 out.push(st.run(sanitize(&format!("[图片：{}]", inlines_plain(alt)))));
             }
             Inline::SoftBreak => out.push(style.run(" ".into())),
@@ -406,23 +634,37 @@ fn atomize(runs: &[Run], avail: f32) -> Vec<Atom> {
             if !word.is_empty() {
                 let mut r = run.clone();
                 r.text = std::mem::take(word);
-                atoms.push(Atom { run: r, space_before: *pending, hard_break: false });
+                atoms.push(Atom {
+                    run: r,
+                    space_before: *pending,
+                    hard_break: false,
+                });
                 *pending = false;
             }
         };
         for c in run.text.chars() {
             if c == '\n' {
                 flush(&mut word, &mut atoms, &mut pending_space);
-                let mut r = run.clone(); r.text = String::new();
-                atoms.push(Atom { run: r, space_before: false, hard_break: true });
+                let mut r = run.clone();
+                r.text = String::new();
+                atoms.push(Atom {
+                    run: r,
+                    space_before: false,
+                    hard_break: true,
+                });
                 pending_space = false;
             } else if c == ' ' || c == '\t' {
                 flush(&mut word, &mut atoms, &mut pending_space);
                 pending_space = true;
             } else if is_wide(c) {
                 flush(&mut word, &mut atoms, &mut pending_space);
-                let mut r = run.clone(); r.text = c.to_string();
-                atoms.push(Atom { run: r, space_before: pending_space, hard_break: false });
+                let mut r = run.clone();
+                r.text = c.to_string();
+                atoms.push(Atom {
+                    run: r,
+                    space_before: pending_space,
+                    hard_break: false,
+                });
                 pending_space = false;
             } else {
                 word.push(c);
@@ -446,15 +688,25 @@ fn atomize(runs: &[Run], avail: f32) -> Vec<Atom> {
         for c in atom.run.text.chars() {
             let cw = char_units(c, atom.run.mono) / 1000.0 * atom.run.size;
             if text_width(&cur, atom.run.size, atom.run.mono) + cw > avail && !cur.is_empty() {
-                let mut r = atom.run.clone(); r.text = std::mem::take(&mut cur);
-                out.push(Atom { run: r, space_before: first && atom.space_before, hard_break: false });
+                let mut r = atom.run.clone();
+                r.text = std::mem::take(&mut cur);
+                out.push(Atom {
+                    run: r,
+                    space_before: first && atom.space_before,
+                    hard_break: false,
+                });
                 first = false;
             }
             cur.push(c);
         }
         if !cur.is_empty() {
-            let mut r = atom.run.clone(); r.text = cur;
-            out.push(Atom { run: r, space_before: first && atom.space_before, hard_break: false });
+            let mut r = atom.run.clone();
+            r.text = cur;
+            out.push(Atom {
+                run: r,
+                space_before: first && atom.space_before,
+                hard_break: false,
+            });
         }
     }
     out
@@ -488,7 +740,9 @@ fn wrap_runs(runs: &[Run], avail: f32) -> Vec<Vec<Run>> {
         }
         let space_w = if atom.space_before && !line.is_empty() {
             char_units(' ', false) / 1000.0 * atom.run.size
-        } else { 0.0 };
+        } else {
+            0.0
+        };
         let aw = atom.run.width();
         if line_w + space_w + aw > avail && !line.is_empty() {
             lines.push(std::mem::take(&mut line));
@@ -507,7 +761,11 @@ fn wrap_runs(runs: &[Run], avail: f32) -> Vec<Vec<Run>> {
 // 坐标系：x 从正文区左缘起、y 从单元顶向下（pt），渲染时再翻到 PDF 坐标。
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum TextAlign { Left, Center, Right }
+enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
 
 #[derive(Debug, Clone)]
 enum Op {
@@ -520,13 +778,28 @@ enum Op {
         runs: Vec<Run>,
     },
     Rect {
-        x: f32, y: f32, w: f32, h: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
         fill: Option<Rgb>,
         stroke: Option<(Rgb, f32)>,
         dash: bool,
     },
-    Line { x1: f32, y1: f32, x2: f32, y2: f32, color: Rgb, width: f32 },
-    Circle { cx: f32, cy: f32, r: f32, fill: Rgb },
+    Line {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        color: Rgb,
+        width: f32,
+    },
+    Circle {
+        cx: f32,
+        cy: f32,
+        r: f32,
+        fill: Rgb,
+    },
 }
 
 /// 分页最小单位：一行文字 / 一行表格 / 一行代码。跨页只在单元之间断。
@@ -555,11 +828,18 @@ struct Item {
 impl Item {
     fn new(units: Vec<Unit>, gap_before: f32) -> Self {
         Item {
-            units, gap_before, keep_with_next: false, keep_first_two: false,
-            repeat_first_unit: false, avoid_widow: false, heading: None,
+            units,
+            gap_before,
+            keep_with_next: false,
+            keep_first_two: false,
+            repeat_first_unit: false,
+            avoid_widow: false,
+            heading: None,
         }
     }
-    fn height(&self) -> f32 { self.units.iter().map(|u| u.height).sum() }
+    fn height(&self) -> f32 {
+        self.units.iter().map(|u| u.height).sum()
+    }
 }
 
 fn baseline_off(line_h: f32, size: f32) -> f32 {
@@ -579,21 +859,42 @@ struct Ctx {
 
 impl Ctx {
     fn root() -> Self {
-        Ctx { indent: 0.0, bar: None, bg: None, color: None, italic: false, size_scale: 1.0 }
+        Ctx {
+            indent: 0.0,
+            bar: None,
+            bg: None,
+            color: None,
+            italic: false,
+            size_scale: 1.0,
+        }
     }
     fn decor_ops(&self, height: f32, content_w: f32) -> Vec<Op> {
         let mut ops = Vec::new();
         if let Some(bg) = self.bg {
-            let x = self.bar.map(|(bx, _)| bx - 8.0).unwrap_or(self.indent - 8.0).max(0.0);
+            let x = self
+                .bar
+                .map(|(bx, _)| bx - 8.0)
+                .unwrap_or(self.indent - 8.0)
+                .max(0.0);
             ops.push(Op::Rect {
-                x, y: 0.0, w: content_w - x, h: height + 0.6,
-                fill: Some(bg), stroke: None, dash: false,
+                x,
+                y: 0.0,
+                w: content_w - x,
+                h: height + 0.6,
+                fill: Some(bg),
+                stroke: None,
+                dash: false,
             });
         }
         if let Some((bx, color)) = self.bar {
             ops.push(Op::Rect {
-                x: bx, y: 0.0, w: 3.0, h: height + 0.6,
-                fill: Some(color), stroke: None, dash: false,
+                x: bx,
+                y: 0.0,
+                w: 3.0,
+                h: height + 0.6,
+                fill: Some(color),
+                stroke: None,
+                dash: false,
             });
         }
         ops
@@ -618,25 +919,37 @@ impl<'a> Builder<'a> {
 
     /// 一段带样式文本 -> 一个 Item（逐行单元，含引用装饰）。
     fn text_item(
-        &self, runs: &[Run], ctx: &Ctx, line_h: f32, gap_before: f32,
-        align: TextAlign, justify: bool,
+        &self,
+        runs: &[Run],
+        ctx: &Ctx,
+        line_h: f32,
+        gap_before: f32,
+        align: TextAlign,
+        justify: bool,
     ) -> Item {
         let avail = self.content_w - ctx.indent;
         let lines = wrap_runs(runs, avail);
         let n = lines.len();
-        let units = lines.into_iter().enumerate().map(|(i, line)| {
-            let size = line.iter().map(|r| r.size).fold(0.0f32, f32::max).max(1.0);
-            let mut ops = ctx.decor_ops(line_h, self.content_w);
-            ops.push(Op::Text {
-                x: ctx.indent,
-                baseline: baseline_off(line_h, size),
-                width: avail,
-                align,
-                justify: justify && i + 1 < n,
-                runs: line,
-            });
-            Unit { height: line_h, ops }
-        }).collect();
+        let units = lines
+            .into_iter()
+            .enumerate()
+            .map(|(i, line)| {
+                let size = line.iter().map(|r| r.size).fold(0.0f32, f32::max).max(1.0);
+                let mut ops = ctx.decor_ops(line_h, self.content_w);
+                ops.push(Op::Text {
+                    x: ctx.indent,
+                    baseline: baseline_off(line_h, size),
+                    width: avail,
+                    align,
+                    justify: justify && i + 1 < n,
+                    runs: line,
+                });
+                Unit {
+                    height: line_h,
+                    ops,
+                }
+            })
+            .collect();
         let mut item = Item::new(units, gap_before);
         item.avoid_widow = true;
         item
@@ -664,8 +977,12 @@ impl<'a> Builder<'a> {
                     return;
                 }
                 let item = self.text_item(
-                    &runs, ctx, BODY_LH * ctx.size_scale, 7.0,
-                    TextAlign::Left, self.opts.justify,
+                    &runs,
+                    ctx,
+                    BODY_LH * ctx.size_scale,
+                    7.0,
+                    TextAlign::Left,
+                    self.opts.justify,
                 );
                 self.items.push(item);
             }
@@ -693,9 +1010,24 @@ impl<'a> Builder<'a> {
                 let mut ops = ctx.decor_ops(20.0, self.content_w);
                 let (x0, x1) = (ctx.indent, self.content_w);
                 let mid = (x0 + x1) / 2.0;
-                ops.push(Op::Line { x1: x0, y1: 10.0, x2: x1, y2: 10.0, color: th.border, width: 0.8 });
-                ops.push(Op::Line { x1: mid - 24.0, y1: 10.0, x2: mid + 24.0, y2: 10.0, color: th.accent, width: 2.0 });
-                self.items.push(Item::new(vec![Unit { height: 20.0, ops }], 6.0));
+                ops.push(Op::Line {
+                    x1: x0,
+                    y1: 10.0,
+                    x2: x1,
+                    y2: 10.0,
+                    color: th.border,
+                    width: 0.8,
+                });
+                ops.push(Op::Line {
+                    x1: mid - 24.0,
+                    y1: 10.0,
+                    x2: mid + 24.0,
+                    y2: 10.0,
+                    color: th.accent,
+                    width: 2.0,
+                });
+                self.items
+                    .push(Item::new(vec![Unit { height: 20.0, ops }], 6.0));
             }
             Block::BlockQuote(inner) => {
                 let mut c = ctx.clone();
@@ -726,9 +1058,12 @@ impl<'a> Builder<'a> {
                 let mut run = Run::plain(label.to_string(), 11.0, color);
                 run.bold = true;
                 ops.push(Op::Text {
-                    x: c.indent, baseline: baseline_off(20.0, 11.0),
-                    width: self.content_w - c.indent, align: TextAlign::Left,
-                    justify: false, runs: vec![run],
+                    x: c.indent,
+                    baseline: baseline_off(20.0, 11.0),
+                    width: self.content_w - c.indent,
+                    align: TextAlign::Left,
+                    justify: false,
+                    runs: vec![run],
                 });
                 let mut label_item = Item::new(vec![Unit { height: 20.0, ops }], 10.0);
                 label_item.keep_with_next = true;
@@ -739,7 +1074,11 @@ impl<'a> Builder<'a> {
                     first.gap_before = first.gap_before.min(2.0);
                 }
             }
-            Block::List { ordered, start, items } => {
+            Block::List {
+                ordered,
+                start,
+                items,
+            } => {
                 self.list(*ordered, *start, items, ctx);
             }
             Block::Table { head, aligns, rows } => {
@@ -777,14 +1116,19 @@ impl<'a> Builder<'a> {
         if self.opts.heading_numbering {
             let idx = (level - 1) as usize;
             for c in self.heading_counters.iter_mut().take(idx) {
-                if *c == 0 { *c = 1; }
+                if *c == 0 {
+                    *c = 1;
+                }
             }
             self.heading_counters[idx] += 1;
             for c in self.heading_counters.iter_mut().skip(idx + 1) {
                 *c = 0;
             }
-            let num = self.heading_counters[..=idx].iter()
-                .map(|n| n.to_string()).collect::<Vec<_>>().join(".");
+            let num = self.heading_counters[..=idx]
+                .iter()
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+                .join(".");
             let mut r = Run::plain(format!("{num}  "), size, th.accent);
             r.bold = true;
             runs.push(r);
@@ -794,34 +1138,57 @@ impl<'a> Builder<'a> {
         inline_runs(inlines, &st, &self.ctx_doc, &mut runs);
         // 标题内行内代码/链接的颜色被 inline_runs 改成 accent，标题里统一回标题色
         for r in &mut runs {
-            if r.code { r.color = color; r.code = false; }
+            if r.code {
+                r.color = color;
+                r.code = false;
+            }
         }
         let line_h = size * 1.32;
         let avail = self.content_w - ctx.indent;
         let lines = wrap_runs(&runs, avail);
-        let rule_h = match level { 1 => 12.0, 2 => 9.0, _ => 4.0 };
+        let rule_h = match level {
+            1 => 12.0,
+            2 => 9.0,
+            _ => 4.0,
+        };
         let n = lines.len();
-        let units = lines.into_iter().enumerate().map(|(i, line)| {
-            let last = i + 1 == n;
-            let h = line_h + if last { rule_h } else { 0.0 };
-            let mut ops = ctx.decor_ops(h, self.content_w);
-            ops.push(Op::Text {
-                x: ctx.indent, baseline: baseline_off(line_h, size), width: avail,
-                align: TextAlign::Left, justify: false, runs: line,
-            });
-            if last && level == 1 {
-                ops.push(Op::Line {
-                    x1: ctx.indent, y1: line_h + 5.0, x2: self.content_w, y2: line_h + 5.0,
-                    color: th.accent, width: 2.0,
+        let units = lines
+            .into_iter()
+            .enumerate()
+            .map(|(i, line)| {
+                let last = i + 1 == n;
+                let h = line_h + if last { rule_h } else { 0.0 };
+                let mut ops = ctx.decor_ops(h, self.content_w);
+                ops.push(Op::Text {
+                    x: ctx.indent,
+                    baseline: baseline_off(line_h, size),
+                    width: avail,
+                    align: TextAlign::Left,
+                    justify: false,
+                    runs: line,
                 });
-            } else if last && level == 2 {
-                ops.push(Op::Line {
-                    x1: ctx.indent, y1: line_h + 4.0, x2: self.content_w, y2: line_h + 4.0,
-                    color: th.border, width: 0.9,
-                });
-            }
-            Unit { height: h, ops }
-        }).collect();
+                if last && level == 1 {
+                    ops.push(Op::Line {
+                        x1: ctx.indent,
+                        y1: line_h + 5.0,
+                        x2: self.content_w,
+                        y2: line_h + 5.0,
+                        color: th.accent,
+                        width: 2.0,
+                    });
+                } else if last && level == 2 {
+                    ops.push(Op::Line {
+                        x1: ctx.indent,
+                        y1: line_h + 4.0,
+                        x2: self.content_w,
+                        y2: line_h + 4.0,
+                        color: th.border,
+                        width: 0.9,
+                    });
+                }
+                Unit { height: h, ops }
+            })
+            .collect();
         let mut item = Item::new(units, gap_before);
         item.keep_with_next = true;
         item.heading = Some((level, sanitize(&plain)));
@@ -833,24 +1200,56 @@ impl<'a> Builder<'a> {
         let (x, w, h) = (ctx.indent, self.content_w - ctx.indent, 104.0);
         let mut ops = ctx.decor_ops(h, self.content_w);
         ops.push(Op::Rect {
-            x, y: 2.0, w, h: h - 4.0, fill: Some(th.panel.blend(th.bg, 0.4)),
-            stroke: Some((th.border, 0.9)), dash: true,
+            x,
+            y: 2.0,
+            w,
+            h: h - 4.0,
+            fill: Some(th.panel.blend(th.bg, 0.4)),
+            stroke: Some((th.border, 0.9)),
+            dash: true,
         });
-        let title = if alt.trim().is_empty() { "图片".to_string() } else { format!("图片：{}", sanitize(alt)) };
+        let title = if alt.trim().is_empty() {
+            "图片".to_string()
+        } else {
+            format!("图片：{}", sanitize(alt))
+        };
         ops.push(Op::Text {
-            x, baseline: 48.0, width: w, align: TextAlign::Center, justify: false,
-            runs: vec![Run::plain(truncate_to(&title, 11.5, w - 24.0), 11.5, th.muted)],
+            x,
+            baseline: 48.0,
+            width: w,
+            align: TextAlign::Center,
+            justify: false,
+            runs: vec![Run::plain(
+                truncate_to(&title, 11.5, w - 24.0),
+                11.5,
+                th.muted,
+            )],
         });
         if !dest.is_empty() {
             ops.push(Op::Text {
-                x, baseline: 68.0, width: w, align: TextAlign::Center, justify: false,
-                runs: vec![Run::plain(truncate_to(&sanitize(dest), 9.0, w - 24.0), 9.0, th.muted)],
+                x,
+                baseline: 68.0,
+                width: w,
+                align: TextAlign::Center,
+                justify: false,
+                runs: vec![Run::plain(
+                    truncate_to(&sanitize(dest), 9.0, w - 24.0),
+                    9.0,
+                    th.muted,
+                )],
             });
         }
-        self.items.push(Item::new(vec![Unit { height: h, ops }], 8.0));
+        self.items
+            .push(Item::new(vec![Unit { height: h, ops }], 8.0));
     }
 
-    fn list(&mut self, ordered: bool, start: u64, items: &[reader_core::model::ListItem], ctx: &Ctx) {
+    fn list(
+        &mut self,
+        ordered: bool,
+        start: u64,
+        items: &[reader_core::model::ListItem],
+        ctx: &Ctx,
+    ) {
         let marker_w = 22.0;
         for (i, item) in items.iter().enumerate() {
             let mut c = ctx.clone();
@@ -864,28 +1263,45 @@ impl<'a> Builder<'a> {
                 // 首块不是段落（嵌套列表/代码等）：先放一行标记占位
                 let mut ops = ctx.decor_ops(18.0, self.content_w);
                 ops.push(Op::Text {
-                    x: c.indent, baseline: baseline_off(18.0, BODY_SIZE), width: 10.0,
-                    align: TextAlign::Left, justify: false, runs: vec![],
+                    x: c.indent,
+                    baseline: baseline_off(18.0, BODY_SIZE),
+                    width: 10.0,
+                    align: TextAlign::Left,
+                    justify: false,
+                    runs: vec![],
                 });
-                self.items.push(Item::new(vec![Unit { height: 18.0, ops }], 3.0));
+                self.items
+                    .push(Item::new(vec![Unit { height: 18.0, ops }], 3.0));
                 self.collect(&item.blocks, &c);
             }
             // 标记画进首个单元，与首行基线对齐
-            let baseline = self.items.get(start_idx)
+            let baseline = self
+                .items
+                .get(start_idx)
                 .and_then(|first| first.units.first())
-                .and_then(|unit| unit.ops.iter().find_map(|op| match op {
-                    Op::Text { baseline, .. } => Some(*baseline),
-                    _ => None,
-                }))
+                .and_then(|unit| {
+                    unit.ops.iter().find_map(|op| match op {
+                        Op::Text { baseline, .. } => Some(*baseline),
+                        _ => None,
+                    })
+                })
                 .unwrap_or(14.0);
             let marker_ops = self.marker_ops(
-                ordered, start + i as u64, item.checked, ctx.indent, marker_w, baseline,
+                ordered,
+                start + i as u64,
+                item.checked,
+                ctx.indent,
+                marker_w,
+                baseline,
             );
             if let Some(first) = self.items.get_mut(start_idx) {
                 first.gap_before = if i == 0 { 6.0 } else { 3.0 };
                 if let Some(unit) = first.units.first_mut() {
                     // 标记在底色之上、文字之下：插到文字 op 之前
-                    let pos = unit.ops.iter().position(|op| matches!(op, Op::Text { .. }))
+                    let pos = unit
+                        .ops
+                        .iter()
+                        .position(|op| matches!(op, Op::Text { .. }))
                         .unwrap_or(unit.ops.len());
                     for (k, op) in marker_ops.into_iter().enumerate() {
                         unit.ops.insert(pos + k, op);
@@ -896,23 +1312,45 @@ impl<'a> Builder<'a> {
     }
 
     fn marker_ops(
-        &self, ordered: bool, num: u64, checked: Option<bool>,
-        x: f32, marker_w: f32, baseline: f32,
+        &self,
+        ordered: bool,
+        num: u64,
+        checked: Option<bool>,
+        x: f32,
+        marker_w: f32,
+        baseline: f32,
     ) -> Vec<Op> {
         let th = self.theme;
         match checked {
             Some(done) => {
                 let (bx, by, s) = (x + 2.0, baseline - 9.5, 11.0);
                 let mut ops = vec![Op::Rect {
-                    x: bx, y: by, w: s, h: s,
+                    x: bx,
+                    y: by,
+                    w: s,
+                    h: s,
                     fill: if done { Some(th.accent) } else { None },
                     stroke: Some((if done { th.accent } else { th.muted }, 1.0)),
                     dash: false,
                 }];
                 if done {
                     let tick = if th.dark { th.bg } else { Rgb(255, 255, 255) };
-                    ops.push(Op::Line { x1: bx + 2.0, y1: by + 5.5, x2: bx + 4.5, y2: by + 8.5, color: tick, width: 1.6 });
-                    ops.push(Op::Line { x1: bx + 4.5, y1: by + 8.5, x2: bx + 9.0, y2: by + 2.5, color: tick, width: 1.6 });
+                    ops.push(Op::Line {
+                        x1: bx + 2.0,
+                        y1: by + 5.5,
+                        x2: bx + 4.5,
+                        y2: by + 8.5,
+                        color: tick,
+                        width: 1.6,
+                    });
+                    ops.push(Op::Line {
+                        x1: bx + 4.5,
+                        y1: by + 8.5,
+                        x2: bx + 9.0,
+                        y2: by + 2.5,
+                        color: tick,
+                        width: 1.6,
+                    });
                 }
                 ops
             }
@@ -920,22 +1358,38 @@ impl<'a> Builder<'a> {
                 let mut r = Run::plain(format!("{num}."), BODY_SIZE, th.accent);
                 r.bold = true;
                 vec![Op::Text {
-                    x, baseline, width: marker_w - 6.0, align: TextAlign::Right,
-                    justify: false, runs: vec![r],
+                    x,
+                    baseline,
+                    width: marker_w - 6.0,
+                    align: TextAlign::Right,
+                    justify: false,
+                    runs: vec![r],
                 }]
             }
-            None => vec![Op::Circle { cx: x + 7.0, cy: baseline - 4.0, r: 2.4, fill: th.accent }],
+            None => vec![Op::Circle {
+                cx: x + 7.0,
+                cy: baseline - 4.0,
+                r: 2.4,
+                fill: th.accent,
+            }],
         }
     }
 
     // ----- 表格 -----
 
     fn table(
-        &self, head: &[Vec<Inline>], aligns: &[Align],
-        rows: &[Vec<Vec<Inline>>], ctx: &Ctx,
+        &self,
+        head: &[Vec<Inline>],
+        aligns: &[Align],
+        rows: &[Vec<Vec<Inline>>],
+        ctx: &Ctx,
     ) -> Option<Item> {
         let th = self.theme;
-        let cols = head.len().max(rows.iter().map(|r| r.len()).max().unwrap_or(0));
+        // 列数封顶：万列宽表在 A4 上无意义且逐列排版吃资源（超出列不渲染）
+        let cols = head
+            .len()
+            .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
+            .min(64);
         if cols == 0 {
             return None;
         }
@@ -975,75 +1429,115 @@ impl<'a> Builder<'a> {
             v
         };
 
-        let row_unit = |cells: &[Vec<Inline>], bold: bool, bg: Option<Rgb>, is_head: bool| -> Unit {
-            let wrapped: Vec<Vec<Vec<Run>>> = (0..cols).map(|i| {
-                let cell = cells.get(i).map(|c| c.as_slice()).unwrap_or(&[]);
-                wrap_runs(&cell_runs(cell, bold), widths[i] - pad_x * 2.0)
-            }).collect();
-            let lines = wrapped.iter().map(|c| c.len()).max().unwrap_or(1).max(1);
-            let height = lines as f32 * line_h + pad_y * 2.0;
-            let mut ops = ctx.decor_ops(height, self.content_w);
-            if let Some(bg) = bg {
-                ops.push(Op::Rect {
-                    x: ctx.indent, y: 0.0, w: avail, h: height + 0.6,
-                    fill: Some(bg), stroke: None, dash: false,
-                });
-            }
-            // 竖线 + 底线（顶线只在表头画，跨页重复表头时自带）
-            for i in 0..=cols {
-                let x = if i < cols { xs[i] } else { ctx.indent + avail };
-                ops.push(Op::Line { x1: x, y1: 0.0, x2: x, y2: height, color: th.border, width: 0.7 });
-            }
-            if is_head {
-                ops.push(Op::Line {
-                    x1: ctx.indent, y1: 0.4, x2: ctx.indent + avail, y2: 0.4,
-                    color: th.border, width: 0.9,
-                });
-                ops.push(Op::Line {
-                    x1: ctx.indent, y1: height - 0.4, x2: ctx.indent + avail, y2: height - 0.4,
-                    color: th.accent, width: 1.4,
-                });
-            } else {
-                ops.push(Op::Line {
-                    x1: ctx.indent, y1: height - 0.35, x2: ctx.indent + avail, y2: height - 0.35,
-                    color: th.border, width: 0.7,
-                });
-            }
-            for (i, cell_lines) in wrapped.into_iter().enumerate() {
-                let align = match aligns.get(i) {
-                    Some(Align::Center) => TextAlign::Center,
-                    Some(Align::Right) => TextAlign::Right,
-                    _ => TextAlign::Left,
-                };
-                for (li, line) in cell_lines.into_iter().enumerate() {
-                    if line.iter().all(|r| r.text.is_empty()) {
-                        continue;
-                    }
-                    ops.push(Op::Text {
-                        x: xs[i] + pad_x,
-                        baseline: pad_y + baseline_off(line_h, size) + li as f32 * line_h,
-                        width: widths[i] - pad_x * 2.0,
-                        align, justify: false, runs: line,
+        let row_unit =
+            |cells: &[Vec<Inline>], bold: bool, bg: Option<Rgb>, is_head: bool| -> Unit {
+                let wrapped: Vec<Vec<Vec<Run>>> = (0..cols)
+                    .map(|i| {
+                        let cell = cells.get(i).map(|c| c.as_slice()).unwrap_or(&[]);
+                        wrap_runs(&cell_runs(cell, bold), widths[i] - pad_x * 2.0)
+                    })
+                    .collect();
+                let lines = wrapped.iter().map(|c| c.len()).max().unwrap_or(1).max(1);
+                let height = lines as f32 * line_h + pad_y * 2.0;
+                let mut ops = ctx.decor_ops(height, self.content_w);
+                if let Some(bg) = bg {
+                    ops.push(Op::Rect {
+                        x: ctx.indent,
+                        y: 0.0,
+                        w: avail,
+                        h: height + 0.6,
+                        fill: Some(bg),
+                        stroke: None,
+                        dash: false,
                     });
                 }
-            }
-            Unit { height, ops }
-        };
+                // 竖线 + 底线（顶线只在表头画，跨页重复表头时自带）
+                for i in 0..=cols {
+                    let x = if i < cols { xs[i] } else { ctx.indent + avail };
+                    ops.push(Op::Line {
+                        x1: x,
+                        y1: 0.0,
+                        x2: x,
+                        y2: height,
+                        color: th.border,
+                        width: 0.7,
+                    });
+                }
+                if is_head {
+                    ops.push(Op::Line {
+                        x1: ctx.indent,
+                        y1: 0.4,
+                        x2: ctx.indent + avail,
+                        y2: 0.4,
+                        color: th.border,
+                        width: 0.9,
+                    });
+                    ops.push(Op::Line {
+                        x1: ctx.indent,
+                        y1: height - 0.4,
+                        x2: ctx.indent + avail,
+                        y2: height - 0.4,
+                        color: th.accent,
+                        width: 1.4,
+                    });
+                } else {
+                    ops.push(Op::Line {
+                        x1: ctx.indent,
+                        y1: height - 0.35,
+                        x2: ctx.indent + avail,
+                        y2: height - 0.35,
+                        color: th.border,
+                        width: 0.7,
+                    });
+                }
+                for (i, cell_lines) in wrapped.into_iter().enumerate() {
+                    let align = match aligns.get(i) {
+                        Some(Align::Center) => TextAlign::Center,
+                        Some(Align::Right) => TextAlign::Right,
+                        _ => TextAlign::Left,
+                    };
+                    for (li, line) in cell_lines.into_iter().enumerate() {
+                        if line.iter().all(|r| r.text.is_empty()) {
+                            continue;
+                        }
+                        ops.push(Op::Text {
+                            x: xs[i] + pad_x,
+                            baseline: pad_y + baseline_off(line_h, size) + li as f32 * line_h,
+                            width: widths[i] - pad_x * 2.0,
+                            align,
+                            justify: false,
+                            runs: line,
+                        });
+                    }
+                }
+                Unit { height, ops }
+            };
 
         let mut units = vec![row_unit(head, true, Some(th.panel), true)];
         for (i, row) in rows.iter().enumerate() {
-            let bg = if i % 2 == 1 { Some(th.panel.blend(th.bg, 0.55)) } else { None };
+            let bg = if i % 2 == 1 {
+                Some(th.panel.blend(th.bg, 0.55))
+            } else {
+                None
+            };
             units.push(row_unit(row, false, bg, false));
         }
         let mut item = Item::new(units, 9.0);
-        item.keep_first_two = rows.len() >= 1;
+        item.keep_first_two = !rows.is_empty();
         item.repeat_first_unit = !rows.is_empty();
         Some(item)
     }
 
     // ----- 代码块 -----
 
-    fn code_block(&mut self, label: Option<&str>, lang: Option<&str>, code: &str, ctx: &Ctx, highlight_it: bool) {
+    fn code_block(
+        &mut self,
+        label: Option<&str>,
+        lang: Option<&str>,
+        code: &str,
+        ctx: &Ctx,
+        highlight_it: bool,
+    ) {
         let th = self.theme;
         let size = 9.5;
         let line_h = 14.5;
@@ -1053,28 +1547,64 @@ impl<'a> Builder<'a> {
         let line_runs = if highlight_it {
             code_line_runs(&expanded, lang, th, size)
         } else {
-            expanded.split('\n').map(|l| {
-                let mut r = Run::plain(sanitize(l), size, th.text);
-                r.mono = true;
-                vec![r]
-            }).collect::<Vec<_>>()
+            expanded
+                .split('\n')
+                .map(|l| {
+                    let mut r = Run::plain(sanitize(l), size, th.text);
+                    r.mono = true;
+                    vec![r]
+                })
+                .collect::<Vec<_>>()
         };
-        let line_runs = trim_trailing_empty(line_runs, &expanded);
+        let mut line_runs = trim_trailing_empty(line_runs, &expanded);
+        // 单个代码块行数封顶（节点预算数不到块内行数，32MB 代码可达百万行）
+        const MAX_CODE_LINES: usize = 100_000;
+        if line_runs.len() > MAX_CODE_LINES {
+            line_runs.truncate(MAX_CODE_LINES);
+            let mut r = Run::plain(
+                format!("…（代码过长，仅显示前 {MAX_CODE_LINES} 行）"),
+                size,
+                th.muted,
+            );
+            r.mono = true;
+            line_runs.push(vec![r]);
+        }
         let total = line_runs.len();
         let gutter_w = if self.opts.code_line_numbers {
             text_width(&total.to_string(), size, true) + 16.0
-        } else { 10.0 };
+        } else {
+            10.0
+        };
         let code_x = x0 + gutter_w + 6.0;
         let code_avail = (self.content_w - code_x - 10.0).max(60.0);
 
         let bg_ops = |height: f32| -> Vec<Op> {
             let mut ops = ctx.decor_ops(height, self.content_w);
             ops.push(Op::Rect {
-                x: x0, y: 0.0, w: avail, h: height + 0.6,
-                fill: Some(th.code_bg), stroke: None, dash: false,
+                x: x0,
+                y: 0.0,
+                w: avail,
+                h: height + 0.6,
+                fill: Some(th.code_bg),
+                stroke: None,
+                dash: false,
             });
-            ops.push(Op::Line { x1: x0 + 0.4, y1: 0.0, x2: x0 + 0.4, y2: height, color: th.border, width: 0.8 });
-            ops.push(Op::Line { x1: self.content_w - 0.4, y1: 0.0, x2: self.content_w - 0.4, y2: height, color: th.border, width: 0.8 });
+            ops.push(Op::Line {
+                x1: x0 + 0.4,
+                y1: 0.0,
+                x2: x0 + 0.4,
+                y2: height,
+                color: th.border,
+                width: 0.8,
+            });
+            ops.push(Op::Line {
+                x1: self.content_w - 0.4,
+                y1: 0.0,
+                x2: self.content_w - 0.4,
+                y2: height,
+                color: th.border,
+                width: 0.8,
+            });
             ops
         };
 
@@ -1082,21 +1612,39 @@ impl<'a> Builder<'a> {
         // 顶栏：语言标签 + 顶边线；无标签时只留内边距
         let head_h = if label.is_some() { 19.0 } else { 7.0 };
         let mut ops = bg_ops(head_h);
-        ops.push(Op::Line { x1: x0, y1: 0.4, x2: self.content_w, y2: 0.4, color: th.border, width: 0.8 });
+        ops.push(Op::Line {
+            x1: x0,
+            y1: 0.4,
+            x2: self.content_w,
+            y2: 0.4,
+            color: th.border,
+            width: 0.8,
+        });
         if let Some(label) = label {
             let mut r = Run::plain(sanitize(label), 8.5, th.muted);
             r.bold = true;
             ops.push(Op::Text {
-                x: x0 + 10.0, baseline: baseline_off(head_h, 8.5), width: avail - 20.0,
-                align: TextAlign::Left, justify: false, runs: vec![r],
+                x: x0 + 10.0,
+                baseline: baseline_off(head_h, 8.5),
+                width: avail - 20.0,
+                align: TextAlign::Left,
+                justify: false,
+                runs: vec![r],
             });
             let count = Run::plain(format!("{total} 行"), 8.5, th.muted);
             ops.push(Op::Text {
-                x: x0 + 10.0, baseline: baseline_off(head_h, 8.5), width: avail - 20.0,
-                align: TextAlign::Right, justify: false, runs: vec![count],
+                x: x0 + 10.0,
+                baseline: baseline_off(head_h, 8.5),
+                width: avail - 20.0,
+                align: TextAlign::Right,
+                justify: false,
+                runs: vec![count],
             });
         }
-        units.push(Unit { height: head_h, ops });
+        units.push(Unit {
+            height: head_h,
+            ops,
+        });
 
         for (i, runs) in line_runs.iter().enumerate() {
             let wrapped = wrap_code_line(runs, code_avail);
@@ -1104,13 +1652,20 @@ impl<'a> Builder<'a> {
                 let mut ops = bg_ops(line_h);
                 if self.opts.code_line_numbers {
                     ops.push(Op::Line {
-                        x1: x0 + gutter_w, y1: 0.0, x2: x0 + gutter_w, y2: line_h,
-                        color: th.border, width: 0.6,
+                        x1: x0 + gutter_w,
+                        y1: 0.0,
+                        x2: x0 + gutter_w,
+                        y2: line_h,
+                        color: th.border,
+                        width: 0.6,
                     });
                     if wi == 0 {
                         ops.push(Op::Text {
-                            x: x0, baseline: baseline_off(line_h, size), width: gutter_w - 7.0,
-                            align: TextAlign::Right, justify: false,
+                            x: x0,
+                            baseline: baseline_off(line_h, size),
+                            width: gutter_w - 7.0,
+                            align: TextAlign::Right,
+                            justify: false,
                             runs: vec![{
                                 let mut r = Run::plain((i + 1).to_string(), size, th.muted);
                                 r.mono = true;
@@ -1120,20 +1675,37 @@ impl<'a> Builder<'a> {
                     }
                 }
                 // 续行缩进两格，与代码起始列错开以示折行
-                let indent_extra = if wi == 0 { 0.0 } else { char_units(' ', true) / 1000.0 * size * 2.0 };
+                let indent_extra = if wi == 0 {
+                    0.0
+                } else {
+                    char_units(' ', true) / 1000.0 * size * 2.0
+                };
                 if seg.iter().any(|r| !r.text.is_empty()) {
                     ops.push(Op::Text {
-                        x: code_x + indent_extra, baseline: baseline_off(line_h, size),
-                        width: code_avail - indent_extra, align: TextAlign::Left,
-                        justify: false, runs: seg,
+                        x: code_x + indent_extra,
+                        baseline: baseline_off(line_h, size),
+                        width: code_avail - indent_extra,
+                        align: TextAlign::Left,
+                        justify: false,
+                        runs: seg,
                     });
                 }
-                units.push(Unit { height: line_h, ops });
+                units.push(Unit {
+                    height: line_h,
+                    ops,
+                });
             }
         }
         // 底内边距 + 底边线
         let mut ops = bg_ops(7.0);
-        ops.push(Op::Line { x1: x0, y1: 6.6, x2: self.content_w, y2: 6.6, color: th.border, width: 0.8 });
+        ops.push(Op::Line {
+            x1: x0,
+            y1: 6.6,
+            x2: self.content_w,
+            y2: 6.6,
+            color: th.border,
+            width: 0.8,
+        });
         units.push(Unit { height: 7.0, ops });
 
         let mut item = Item::new(units, 9.0);
@@ -1148,11 +1720,23 @@ impl<'a> Builder<'a> {
         let th = self.theme;
         let ctx = Ctx::root();
         let mut ops = Vec::new();
-        ops.push(Op::Line { x1: 0.0, y1: 8.0, x2: self.content_w * 0.35, y2: 8.0, color: th.border, width: 0.9 });
-        self.items.push(Item::new(vec![Unit { height: 16.0, ops }], 14.0));
+        ops.push(Op::Line {
+            x1: 0.0,
+            y1: 8.0,
+            x2: self.content_w * 0.35,
+            y2: 8.0,
+            color: th.border,
+            width: 0.9,
+        });
+        self.items
+            .push(Item::new(vec![Unit { height: 16.0, ops }], 14.0));
         for (i, def) in doc.footnotes.iter().enumerate() {
-            let text = def.children.iter()
-                .map(reader_core::model::block_plain).collect::<Vec<_>>().join(" ");
+            let text = def
+                .children
+                .iter()
+                .map(reader_core::model::block_plain)
+                .collect::<Vec<_>>()
+                .join(" ");
             let mut num = Run::plain(format!("{}. ", i + 1), 10.0, th.accent);
             num.bold = true;
             let runs = vec![num, Run::plain(sanitize(&text), 10.0, th.muted)];
@@ -1168,11 +1752,46 @@ impl<'a> Builder<'a> {
 
 fn alert_style(kind: &str, dark: bool) -> (&'static str, Rgb) {
     match kind.to_ascii_uppercase().as_str() {
-        "TIP" => ("TIP · 提示", if dark { Rgb(63, 185, 80) } else { Rgb(26, 127, 55) }),
-        "IMPORTANT" => ("IMPORTANT · 重要", if dark { Rgb(171, 125, 249) } else { Rgb(130, 80, 223) }),
-        "WARNING" => ("WARNING · 警告", if dark { Rgb(210, 153, 34) } else { Rgb(154, 103, 0) }),
-        "CAUTION" => ("CAUTION · 注意", if dark { Rgb(248, 81, 73) } else { Rgb(207, 34, 46) }),
-        _ => ("NOTE · 说明", if dark { Rgb(47, 129, 247) } else { Rgb(9, 105, 218) }),
+        "TIP" => (
+            "TIP · 提示",
+            if dark {
+                Rgb(63, 185, 80)
+            } else {
+                Rgb(26, 127, 55)
+            },
+        ),
+        "IMPORTANT" => (
+            "IMPORTANT · 重要",
+            if dark {
+                Rgb(171, 125, 249)
+            } else {
+                Rgb(130, 80, 223)
+            },
+        ),
+        "WARNING" => (
+            "WARNING · 警告",
+            if dark {
+                Rgb(210, 153, 34)
+            } else {
+                Rgb(154, 103, 0)
+            },
+        ),
+        "CAUTION" => (
+            "CAUTION · 注意",
+            if dark {
+                Rgb(248, 81, 73)
+            } else {
+                Rgb(207, 34, 46)
+            },
+        ),
+        _ => (
+            "NOTE · 说明",
+            if dark {
+                Rgb(47, 129, 247)
+            } else {
+                Rgb(9, 105, 218)
+            },
+        ),
     }
 }
 
@@ -1182,7 +1801,10 @@ fn strip_html(html: &str) -> String {
     for c in html.chars() {
         match c {
             '<' => in_tag = true,
-            '>' => { in_tag = false; out.push(' '); }
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
             c if !in_tag => out.push(c),
             _ => {}
         }
@@ -1196,7 +1818,11 @@ fn table_col_widths(natural: &[f32], avail: f32) -> Vec<f32> {
     if cols == 0 {
         return Vec::new();
     }
-    let min_w = if cols * 44 > avail as usize { 30.0 } else { 44.0 };
+    let min_w = if cols * 44 > avail as usize {
+        30.0
+    } else {
+        44.0
+    };
     let cap = (avail * 0.55).max(min_w);
     let weights: Vec<f32> = natural.iter().map(|w| w.clamp(min_w, cap)).collect();
     let sum: f32 = weights.iter().sum();
@@ -1237,8 +1863,14 @@ fn expand_tabs(code: &str) -> String {
                 out.extend(std::iter::repeat_n(' ', n));
                 col += n;
             }
-            '\n' => { out.push(c); col = 0; }
-            c => { out.push(c); col += if is_wide(c) { 2 } else { 1 }; }
+            '\n' => {
+                out.push(c);
+                col = 0;
+            }
+            c => {
+                out.push(c);
+                col += if is_wide(c) { 2 } else { 1 };
+            }
         }
     }
     out
@@ -1267,7 +1899,8 @@ fn code_line_runs(code: &str, lang: Option<&str>, th: PdfTheme, size: f32) -> Ve
             ty: Color32::from_rgb(111, 66, 193),
         }
     };
-    let job = crate::highlight::highlight(code, lang, FontId::new(size, FontFamily::Monospace), colors);
+    let job =
+        crate::highlight::highlight(code, lang, FontId::new(size, FontFamily::Monospace), colors);
     // 逐行字节范围
     let mut ranges = Vec::new();
     let mut start = 0usize;
@@ -1278,31 +1911,37 @@ fn code_line_runs(code: &str, lang: Option<&str>, th: PdfTheme, size: f32) -> Ve
         }
     }
     ranges.push((start, code.len()));
-    ranges.into_iter().map(|(ls, le)| {
-        let mut runs = Vec::new();
-        for sec in &job.sections {
-            let (s, e) = (sec.byte_range.start.max(ls), sec.byte_range.end.min(le));
-            if s < e {
-                let mut r = Run::plain(sanitize(&job.text[s..e]), size, rgb(sec.format.color));
+    ranges
+        .into_iter()
+        .map(|(ls, le)| {
+            let mut runs = Vec::new();
+            for sec in &job.sections {
+                let (s, e) = (sec.byte_range.start.max(ls), sec.byte_range.end.min(le));
+                if s < e {
+                    let mut r = Run::plain(sanitize(&job.text[s..e]), size, rgb(sec.format.color));
+                    r.mono = true;
+                    runs.push(r);
+                }
+            }
+            if runs.is_empty() {
+                let mut r = Run::plain(String::new(), size, th.text);
                 r.mono = true;
                 runs.push(r);
             }
-        }
-        if runs.is_empty() {
-            let mut r = Run::plain(String::new(), size, th.text);
-            r.mono = true;
-            runs.push(r);
-        }
-        runs
-    }).collect()
+            runs
+        })
+        .collect()
 }
 
 fn trim_trailing_empty(mut lines: Vec<Vec<Run>>, code: &str) -> Vec<Vec<Run>> {
-    if code.ends_with('\n') && lines.len() > 1 {
-        if lines.last().map(|l| l.iter().all(|r| r.text.is_empty())).unwrap_or(false) {
+    if code.ends_with('\n') && lines.len() > 1
+        && lines
+            .last()
+            .map(|l| l.iter().all(|r| r.text.is_empty()))
+            .unwrap_or(false)
+        {
             lines.pop();
         }
-    }
     if lines.is_empty() {
         lines.push(vec![]);
     }
@@ -1344,7 +1983,9 @@ fn wrap_code_line(runs: &[Run], avail: f32) -> Vec<Vec<Run>> {
         }
         let end = if j < chars.len() {
             last_break.filter(|&b| b > i && b < j).unwrap_or(j)
-        } else { j };
+        } else {
+            j
+        };
         // 组装 runs（合并同色相邻字符），行尾空格去掉
         let mut seg: Vec<Run> = Vec::new();
         for (c, tpl) in &chars[i..end] {
@@ -1362,7 +2003,11 @@ fn wrap_code_line(runs: &[Run], avail: f32) -> Vec<Vec<Run>> {
         while seg.last().map(|r| r.text.ends_with(' ')).unwrap_or(false) {
             let last = seg.last_mut().unwrap();
             last.text = last.text.trim_end().to_string();
-            if last.text.is_empty() { seg.pop(); } else { break; }
+            if last.text.is_empty() {
+                seg.pop();
+            } else {
+                break;
+            }
         }
         lines.push(seg);
         i = end;
@@ -1395,6 +2040,8 @@ struct Layout {
     title: String,
     content_w: f32,
     margin: f32,
+    /// 因资源预算被截断的原因（末页明示，不静默丢内容）
+    truncated: Option<String>,
 }
 
 fn doc_title(doc: &Document, opts: &PdfOptions) -> String {
@@ -1425,21 +2072,75 @@ fn layout_document(doc: &Document, opts: &PdfOptions) -> Layout {
     let margin = opts.margin.clamp(36.0, 90.0);
     let content_w = PAGE_W - margin * 2.0;
     let content_h = PAGE_H - CONTENT_TOP - CONTENT_BOTTOM;
-    let footnotes: HashMap<String, usize> = doc.footnotes.iter().enumerate()
-        .map(|(i, f)| (f.id.clone(), i + 1)).collect();
+    let footnotes: HashMap<String, usize> = doc
+        .footnotes
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.id.clone(), i + 1))
+        .collect();
     let mut builder = Builder {
         opts,
         theme: opts.theme,
-        ctx_doc: DocCtx { theme: opts.theme, footnotes },
+        ctx_doc: DocCtx {
+            theme: opts.theme,
+            footnotes,
+        },
         content_w,
         items: Vec::new(),
         heading_counters: [0; 6],
     };
+    // 节点预算先行：手工构造/病态 AST 不进排版（validate 迭代校验不爆栈）
+    if let Err(e) = doc.validate_with_limits(reader_core::MAX_AST_DEPTH, MAX_PDF_NODES) {
+        let notice = format!("文档过大，PDF 导出已拒绝：{e}");
+        let unit = Unit {
+            height: BODY_LH,
+            ops: vec![Op::Text {
+                x: 0.0,
+                baseline: baseline_off(BODY_LH, BODY_SIZE),
+                width: content_w,
+                align: TextAlign::Left,
+                justify: false,
+                runs: vec![Run::plain(sanitize(&notice), BODY_SIZE, opts.theme.text)],
+            }],
+        };
+        return Layout {
+            pages: vec![PageLayout {
+                units: vec![(0.0, unit)],
+                section: None,
+            }],
+            marks: Vec::new(),
+            title: doc_title(doc, opts),
+            content_w,
+            margin,
+            truncated: Some(notice),
+        };
+    }
     builder.collect(&doc.blocks, &Ctx::root());
     builder.footnotes(doc);
-    let items = builder.items;
+    // 单元/总高预算：分页前先截断 items，避免超大文档全量克隆进 pages
+    let mut items = builder.items;
+    let mut truncated: Option<String> = None;
+    {
+        let max_h = MAX_PDF_PAGES as f32 * content_h;
+        let (mut acc_h, mut acc_u, mut keep) = (0.0f32, 0usize, items.len());
+        for (i, item) in items.iter().enumerate() {
+            acc_h += item.gap_before + item.height();
+            acc_u += item.units.len();
+            if acc_h > max_h || acc_u > MAX_PDF_UNITS {
+                keep = i;
+                truncated = Some(format!(
+                    "内容超过 PDF 预算（{MAX_PDF_PAGES} 页 / {MAX_PDF_UNITS} 单元），已截断"
+                ));
+                break;
+            }
+        }
+        items.truncate(keep);
+    }
 
-    let mut pages: Vec<PageLayout> = vec![PageLayout { units: Vec::new(), section: None }];
+    let mut pages: Vec<PageLayout> = vec![PageLayout {
+        units: Vec::new(),
+        section: None,
+    }];
     let mut marks: Vec<HeadingMark> = Vec::new();
     let mut y = 0.0f32; // 当前页已用高度
 
@@ -1447,12 +2148,16 @@ fn layout_document(doc: &Document, opts: &PdfOptions) -> Layout {
         let mut gap = if y == 0.0 { 0.0 } else { item.gap_before };
         // 标题不孤悬页底：连同下一块首行一起放不下就整块挪页
         if item.keep_with_next && y > 0.0 {
-            let next_min = items.get(idx + 1)
+            let next_min = items
+                .get(idx + 1)
                 .and_then(|n| n.units.first())
                 .map(|u| u.height.min(42.0))
                 .unwrap_or(0.0);
             if y + gap + item.height() + next_min > content_h {
-                pages.push(PageLayout { units: Vec::new(), section: None });
+                pages.push(PageLayout {
+                    units: Vec::new(),
+                    section: None,
+                });
                 y = 0.0;
                 gap = 0.0;
             }
@@ -1461,23 +2166,35 @@ fn layout_document(doc: &Document, opts: &PdfOptions) -> Layout {
         if item.keep_first_two && y > 0.0 && item.units.len() >= 2 {
             let need = gap + item.units[0].height + item.units[1].height;
             if y + need > content_h {
-                pages.push(PageLayout { units: Vec::new(), section: None });
+                pages.push(PageLayout {
+                    units: Vec::new(),
+                    section: None,
+                });
                 y = 0.0;
                 gap = 0.0;
             }
         }
         // 段落孤行控制：整段放得进一页、但在此页会只剩一行在首/末，则整段挪页
-        if item.avoid_widow && y > 0.0 && item.height() <= content_h
-            && y + gap + item.height() > content_h && item.units.len() >= 2 {
+        if item.avoid_widow
+            && y > 0.0
+            && item.height() <= content_h
+            && y + gap + item.height() > content_h
+            && item.units.len() >= 2
+        {
             let mut fit = 0usize;
             let mut acc = y + gap;
             for u in &item.units {
-                if acc + u.height > content_h { break; }
+                if acc + u.height > content_h {
+                    break;
+                }
                 acc += u.height;
                 fit += 1;
             }
             if fit < 2 || item.units.len() - fit < 2 {
-                pages.push(PageLayout { units: Vec::new(), section: None });
+                pages.push(PageLayout {
+                    units: Vec::new(),
+                    section: None,
+                });
                 y = 0.0;
                 gap = 0.0;
             }
@@ -1486,7 +2203,10 @@ fn layout_document(doc: &Document, opts: &PdfOptions) -> Layout {
         y += gap;
         for (ui, unit) in item.units.iter().enumerate() {
             if y + unit.height > content_h && y > 0.0 {
-                pages.push(PageLayout { units: Vec::new(), section: None });
+                pages.push(PageLayout {
+                    units: Vec::new(),
+                    section: None,
+                });
                 y = 0.0;
                 // 表格跨页重复表头
                 if item.repeat_first_unit && ui > 0 {
@@ -1498,8 +2218,10 @@ fn layout_document(doc: &Document, opts: &PdfOptions) -> Layout {
             if ui == 0 {
                 if let Some((level, title)) = &item.heading {
                     marks.push(HeadingMark {
-                        level: *level, title: title.clone(),
-                        page: pages.len() - 1, y,
+                        level: *level,
+                        title: title.clone(),
+                        page: pages.len() - 1,
+                        y,
                     });
                 }
             }
@@ -1508,19 +2230,48 @@ fn layout_document(doc: &Document, opts: &PdfOptions) -> Layout {
         }
     }
     if pages.is_empty() {
-        pages.push(PageLayout { units: Vec::new(), section: None });
+        pages.push(PageLayout {
+            units: Vec::new(),
+            section: None,
+        });
     }
-    // 每页当前章节：上一页之前最后一个标题；首页则用本页第一个标题
-    for p in 0..pages.len() {
-        let before = marks.iter().filter(|m| m.page < p).last();
-        let section = match before {
-            Some(m) => Some(m.title.clone()),
-            None => marks.iter().find(|m| m.page == p).map(|m| m.title.clone()),
-        };
-        pages[p].section = section;
+    if pages.len() > MAX_PDF_PAGES {
+        pages.truncate(MAX_PDF_PAGES);
+        truncated = Some(format!(
+            "内容超过 PDF 页数上限（{MAX_PDF_PAGES} 页），已截断"
+        ));
+    }
+    marks.retain(|m| m.page < pages.len());
+    // 每页当前章节：线性扫描（旧版每页全扫 marks，O(页×标题)）
+    {
+        let mut mi = 0usize;
+        let mut current: Option<String> = None;
+        for p in 0..pages.len() {
+            while mi < marks.len() && marks[mi].page < p {
+                current = Some(marks[mi].title.clone());
+                mi += 1;
+            }
+            pages[p].section = current.clone().or_else(|| {
+                marks
+                    .get(mi)
+                    .filter(|m| m.page == p)
+                    .map(|m| m.title.clone())
+            });
+        }
+    }
+    if marks.len() > MAX_PDF_MARKS {
+        marks.truncate(MAX_PDF_MARKS);
+        truncated.get_or_insert_with(|| format!("标题过多，PDF 书签只保留前 {MAX_PDF_MARKS} 个"));
     }
 
-    Layout { pages, marks, title: doc_title(doc, opts), content_w, margin }
+    Layout {
+        pages,
+        marks,
+        title: doc_title(doc, opts),
+        content_w,
+        margin,
+        truncated,
+    }
 }
 
 // ---------- 内容流渲染 ----------
@@ -1550,7 +2301,15 @@ impl Renderer {
     fn render_ops(&mut self, ops: &[Op], origin_top: f32, out: &mut String) {
         for op in ops {
             match op {
-                Op::Rect { x, y, w, h, fill, stroke, dash } => {
+                Op::Rect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    fill,
+                    stroke,
+                    dash,
+                } => {
                     out.push_str("q\n");
                     if *dash {
                         out.push_str("[4 3] 0 d\n");
@@ -1563,7 +2322,10 @@ impl Renderer {
                     }
                     out.push_str(&format!(
                         "{} {} {} {} re {}\nQ\n",
-                        num(self.margin + x), num(origin_top - y - h), num(*w), num(*h),
+                        num(self.margin + x),
+                        num(origin_top - y - h),
+                        num(*w),
+                        num(*h),
                         match (fill, stroke) {
                             (Some(_), Some(_)) => "B",
                             (Some(_), None) => "f",
@@ -1571,12 +2333,22 @@ impl Renderer {
                         }
                     ));
                 }
-                Op::Line { x1, y1, x2, y2, color, width } => {
+                Op::Line {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    color,
+                    width,
+                } => {
                     out.push_str(&format!(
                         "q {} RG {} w 1 J {} {} m {} {} l S Q\n",
-                        color.pdf(), num(*width),
-                        num(self.margin + x1), num(origin_top - y1),
-                        num(self.margin + x2), num(origin_top - y2),
+                        color.pdf(),
+                        num(*width),
+                        num(self.margin + x1),
+                        num(origin_top - y1),
+                        num(self.margin + x2),
+                        num(origin_top - y2),
                     ));
                 }
                 Op::Circle { cx, cy, r, fill } => {
@@ -1586,15 +2358,45 @@ impl Renderer {
                         "q {} rg {} {} m {} {} {} {} {} {} c {} {} {} {} {} {} c \
                          {} {} {} {} {} {} c {} {} {} {} {} {} c f Q\n",
                         fill.pdf(),
-                        num(cx + r), num(cy),
-                        num(cx + r), num(cy + k), num(cx + k), num(cy + r), num(cx), num(cy + r),
-                        num(cx - k), num(cy + r), num(cx - r), num(cy + k), num(cx - r), num(cy),
-                        num(cx - r), num(cy - k), num(cx - k), num(cy - r), num(cx), num(cy - r),
-                        num(cx + k), num(cy - r), num(cx + r), num(cy - k), num(cx + r), num(cy),
+                        num(cx + r),
+                        num(cy),
+                        num(cx + r),
+                        num(cy + k),
+                        num(cx + k),
+                        num(cy + r),
+                        num(cx),
+                        num(cy + r),
+                        num(cx - k),
+                        num(cy + r),
+                        num(cx - r),
+                        num(cy + k),
+                        num(cx - r),
+                        num(cy),
+                        num(cx - r),
+                        num(cy - k),
+                        num(cx - k),
+                        num(cy - r),
+                        num(cx),
+                        num(cy - r),
+                        num(cx + k),
+                        num(cy - r),
+                        num(cx + r),
+                        num(cy - k),
+                        num(cx + r),
+                        num(cy),
                     ));
                 }
-                Op::Text { x, baseline, width, align, justify, runs } => {
-                    self.render_text(*x, *baseline, *width, *align, *justify, runs, origin_top, out);
+                Op::Text {
+                    x,
+                    baseline,
+                    width,
+                    align,
+                    justify,
+                    runs,
+                } => {
+                    self.render_text(
+                        *x, *baseline, *width, *align, *justify, runs, origin_top, out,
+                    );
                 }
             }
         }
@@ -1602,8 +2404,15 @@ impl Renderer {
 
     #[allow(clippy::too_many_arguments)]
     fn render_text(
-        &mut self, x: f32, baseline: f32, width: f32, align: TextAlign,
-        justify: bool, runs: &[Run], origin_top: f32, out: &mut String,
+        &mut self,
+        x: f32,
+        baseline: f32,
+        width: f32,
+        align: TextAlign,
+        justify: bool,
+        runs: &[Run],
+        origin_top: f32,
+        out: &mut String,
     ) {
         let text_w = runs_width(runs);
         let start_x = match align {
@@ -1633,9 +2442,12 @@ impl Renderer {
             let rw = run.width() + extra_per_char * run.text.chars().count() as f32;
             if run.code && !run.text.is_empty() {
                 out.push_str(&format!(
-                    "q {} rg {} {} {} {} re f Q\n", self.code_bg.pdf(),
-                    num(self.margin + rx - 1.5), num(base_pdf_y - run.size * 0.24),
-                    num(rw + 3.0), num(run.size * 1.18),
+                    "q {} rg {} {} {} {} re f Q\n",
+                    self.code_bg.pdf(),
+                    num(self.margin + rx - 1.5),
+                    num(base_pdf_y - run.size * 0.24),
+                    num(rw + 3.0),
+                    num(run.size * 1.18),
                 ));
             }
             if (run.underline || run.strike) && !run.text.trim().is_empty() {
@@ -1646,15 +2458,20 @@ impl Renderer {
                 };
                 out.push_str(&format!(
                     "q {} RG 0.7 w {} {} m {} {} l S Q\n",
-                    run.color.pdf(), num(self.margin + rx), num(ly),
-                    num(self.margin + rx + rw), num(ly),
+                    run.color.pdf(),
+                    num(self.margin + rx),
+                    num(ly),
+                    num(self.margin + rx + rw),
+                    num(ly),
                 ));
             }
             if let Some(uri) = &run.link {
                 if !run.text.trim().is_empty() {
                     self.links.push((
-                        self.margin + rx, base_pdf_y - run.size * 0.28,
-                        self.margin + rx + rw, base_pdf_y + run.size * 0.95,
+                        self.margin + rx,
+                        base_pdf_y - run.size * 0.28,
+                        self.margin + rx + rw,
+                        base_pdf_y + run.size * 0.95,
                         uri.clone(),
                     ));
                 }
@@ -1675,12 +2492,19 @@ impl Renderer {
             let shear = if run.italic { 0.22 } else { 0.0 };
             out.push_str(&format!(
                 "1 0 {} 1 {} {} Tm /F1 {} Tf {} rg ",
-                num(shear), num(self.margin + rx), num(base_pdf_y + run.rise),
-                num(run.size), run.color.pdf(),
+                num(shear),
+                num(self.margin + rx),
+                num(base_pdf_y + run.rise),
+                num(run.size),
+                run.color.pdf(),
             ));
             if run.bold {
                 // 伪粗体：填充+描边（STSong-Light 无粗体字重可换）
-                out.push_str(&format!("2 Tr {} w {} RG ", num(run.size * 0.035), run.color.pdf()));
+                out.push_str(&format!(
+                    "2 Tr {} w {} RG ",
+                    num(run.size * 0.035),
+                    run.color.pdf()
+                ));
             } else {
                 out.push_str("0 Tr ");
             }
@@ -1712,59 +2536,109 @@ impl Renderer {
 }
 
 /// 页眉/页脚 ops（坐标系：x 从左边距起、y 从页顶向下）。
-fn header_footer_ops(
-    opts: &PdfOptions, layout: &Layout, page_idx: usize, total: usize,
-) -> Vec<Op> {
+fn header_footer_ops(opts: &PdfOptions, layout: &Layout, page_idx: usize, total: usize) -> Vec<Op> {
     let th = opts.theme;
     let w = layout.content_w;
     let mut ops = Vec::new();
     let show_header = opts.show_header && (page_idx > 0 || opts.header_on_first_page);
     if show_header {
-        let left = opts.header_text.clone().unwrap_or_else(|| layout.title.clone());
+        let left = opts
+            .header_text
+            .clone()
+            .unwrap_or_else(|| layout.title.clone());
         let section = layout.pages[page_idx].section.clone().unwrap_or_default();
         // 章节与标题相同时右侧不重复
-        let right = if section == left { String::new() } else { section };
+        let right = if section == left {
+            String::new()
+        } else {
+            section
+        };
         if !left.trim().is_empty() {
             ops.push(Op::Text {
-                x: 0.0, baseline: 40.0, width: w * 0.58, align: TextAlign::Left,
+                x: 0.0,
+                baseline: 40.0,
+                width: w * 0.58,
+                align: TextAlign::Left,
                 justify: false,
-                runs: vec![Run::plain(truncate_to(&sanitize(&left), 8.5, w * 0.58), 8.5, th.muted)],
+                runs: vec![Run::plain(
+                    truncate_to(&sanitize(&left), 8.5, w * 0.58),
+                    8.5,
+                    th.muted,
+                )],
             });
         }
         if !right.trim().is_empty() {
             ops.push(Op::Text {
-                x: w * 0.6, baseline: 40.0, width: w * 0.4, align: TextAlign::Right,
+                x: w * 0.6,
+                baseline: 40.0,
+                width: w * 0.4,
+                align: TextAlign::Right,
                 justify: false,
-                runs: vec![Run::plain(truncate_to(&sanitize(&right), 8.5, w * 0.4), 8.5, th.muted)],
+                runs: vec![Run::plain(
+                    truncate_to(&sanitize(&right), 8.5, w * 0.4),
+                    8.5,
+                    th.muted,
+                )],
             });
         }
-        ops.push(Op::Line { x1: 0.0, y1: 48.0, x2: w, y2: 48.0, color: th.border, width: 0.7 });
+        ops.push(Op::Line {
+            x1: 0.0,
+            y1: 48.0,
+            x2: w,
+            y2: 48.0,
+            color: th.border,
+            width: 0.7,
+        });
         // 页眉线中段 accent 小段，与正文分隔线呼应
-        ops.push(Op::Line { x1: 0.0, y1: 48.0, x2: 36.0, y2: 48.0, color: th.accent, width: 1.6 });
+        ops.push(Op::Line {
+            x1: 0.0,
+            y1: 48.0,
+            x2: 36.0,
+            y2: 48.0,
+            color: th.accent,
+            width: 1.6,
+        });
     }
     if opts.show_footer {
         let rule_y = PAGE_H - 44.0;
-        ops.push(Op::Line { x1: 0.0, y1: rule_y, x2: w, y2: rule_y, color: th.border, width: 0.7 });
+        ops.push(Op::Line {
+            x1: 0.0,
+            y1: rule_y,
+            x2: w,
+            y2: rule_y,
+            color: th.border,
+            width: 0.7,
+        });
         if let Some(left) = &opts.footer_text {
             if !left.trim().is_empty() {
                 ops.push(Op::Text {
-                    x: 0.0, baseline: PAGE_H - 30.0, width: w * 0.35,
-                    align: TextAlign::Left, justify: false,
+                    x: 0.0,
+                    baseline: PAGE_H - 30.0,
+                    width: w * 0.35,
+                    align: TextAlign::Left,
+                    justify: false,
                     runs: vec![Run::plain(
-                        truncate_to(&sanitize(left), 8.5, w * 0.35), 8.5, th.muted,
+                        truncate_to(&sanitize(left), 8.5, w * 0.35),
+                        8.5,
+                        th.muted,
                     )],
                 });
             }
         }
-        let fmt = opts.page_number_format.clone()
+        let fmt = opts
+            .page_number_format
+            .clone()
             .unwrap_or_else(|| "第 {page} 页 / 共 {total} 页".to_string());
         if !fmt.trim().is_empty() {
             let label = fmt
                 .replace("{page}", &(page_idx + 1).to_string())
                 .replace("{total}", &total.to_string());
             ops.push(Op::Text {
-                x: w * 0.3, baseline: PAGE_H - 30.0, width: w * 0.4,
-                align: TextAlign::Center, justify: false,
+                x: w * 0.3,
+                baseline: PAGE_H - 30.0,
+                width: w * 0.4,
+                align: TextAlign::Center,
+                justify: false,
                 runs: vec![Run::plain(sanitize(&label), 8.5, th.muted)],
             });
         }
@@ -1776,7 +2650,9 @@ fn header_footer_ops(
 // ---------- PDF 组装 ----------
 
 fn escape_pdf_string(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)")
+    s.replace('\\', "\\\\")
+        .replace('(', "\\(")
+        .replace(')', "\\)")
 }
 
 fn creation_date() -> String {
@@ -1799,7 +2675,9 @@ fn creation_date() -> String {
     let y = if m <= 2 { y + 1 } else { y };
     format!(
         "D:{y:04}{m:02}{d:02}{:02}{:02}{:02}+00'00'",
-        tod / 3600, (tod % 3600) / 60, tod % 60
+        tod / 3600,
+        (tod % 3600) / 60,
+        tod % 60
     )
 }
 
@@ -1813,11 +2691,19 @@ fn assemble(opts: &PdfOptions, layout: &Layout) -> Vec<u8> {
     let mut page_links: Vec<Vec<(f32, f32, f32, f32, String)>> = Vec::new();
     let mut used_chars: BTreeSet<char> = BTreeSet::new();
     for (i, page) in layout.pages.iter().enumerate() {
-        let mut r = Renderer { margin: layout.margin, code_bg: th.code_bg, used_chars: BTreeSet::new(), links: Vec::new() };
+        let mut r = Renderer {
+            margin: layout.margin,
+            code_bg: th.code_bg,
+            used_chars: BTreeSet::new(),
+            links: Vec::new(),
+        };
         let mut s = String::new();
         if th.dark || th.bg != Rgb(255, 255, 255) {
             s.push_str(&format!(
-                "q {} rg 0 0 {} {} re f Q\n", th.bg.pdf(), num(PAGE_W), num(PAGE_H)
+                "q {} rg 0 0 {} {} re f Q\n",
+                th.bg.pdf(),
+                num(PAGE_W),
+                num(PAGE_H)
             ));
         }
         for (y, unit) in &page.units {
@@ -1827,6 +2713,24 @@ fn assemble(opts: &PdfOptions, layout: &Layout) -> Vec<u8> {
         }
         let hf = header_footer_ops(opts, layout, i, total);
         r.render_ops(&hf, PAGE_H, &mut s);
+        if i + 1 == total {
+            if let Some(note) = &layout.truncated {
+                let mut run = Run::plain(sanitize(note), 9.0, th.muted);
+                run.bold = true;
+                r.render_ops(
+                    &[Op::Text {
+                        x: 0.0,
+                        baseline: PAGE_H - 34.0,
+                        width: layout.content_w,
+                        align: TextAlign::Center,
+                        justify: false,
+                        runs: vec![run],
+                    }],
+                    PAGE_H,
+                    &mut s,
+                );
+            }
+        }
         used_chars.extend(r.used_chars);
         page_streams.push(s);
         page_links.push(r.links);
@@ -1870,11 +2774,18 @@ fn assemble(opts: &PdfOptions, layout: &Layout) -> Vec<u8> {
         }
     );
     objs[0] = Some(std::mem::take(&mut catalog).into_bytes());
-    objs[1] = Some(format!(
-        "<< /Type /Pages /Kids [{}] /Count {} >>",
-        page_ids.iter().map(|i| format!("{i} 0 R")).collect::<Vec<_>>().join(" "),
-        total
-    ).into_bytes());
+    objs[1] = Some(
+        format!(
+            "<< /Type /Pages /Kids [{}] /Count {} >>",
+            page_ids
+                .iter()
+                .map(|i| format!("{i} 0 R"))
+                .collect::<Vec<_>>()
+                .join(" "),
+            total
+        )
+        .into_bytes(),
+    );
 
     // 字体 + ToUnicode
     objs[2] = Some(
@@ -1883,17 +2794,23 @@ fn assemble(opts: &PdfOptions, layout: &Layout) -> Vec<u8> {
          /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) /Supplement 2 >> \
          /FontDescriptor << /Type /FontDescriptor /FontName /STSong-Light /Flags 6 \
          /FontBBox [0 -200 1000 900] /Ascent 880 /Descent -120 /CapHeight 700 /StemV 80 >> \
-         /DW 1000 >>] /ToUnicode 4 0 R >>".into(),
+         /DW 1000 >>] /ToUnicode 4 0 R >>"
+            .into(),
     );
     let cmap = to_unicode_cmap(&used_chars);
     objs[3] = Some(stream_obj(cmap.as_bytes()));
 
     // 元数据
-    objs[4] = Some(format!(
-        "<< /Title <{}> /Creator (marktext-reader) /Producer (marktext-reader pdf.rs) \
+    objs[4] = Some(
+        format!(
+            "<< /Title <{}> /Creator (marktext-reader) /Producer (marktext-reader pdf.rs) \
          /CreationDate ({}) /ModDate ({}) >>",
-        hex_utf16be_bom(&layout.title), creation_date(), creation_date()
-    ).into_bytes());
+            hex_utf16be_bom(&layout.title),
+            creation_date(),
+            creation_date()
+        )
+        .into_bytes(),
+    );
 
     // 页面 / 内容 / 链接注释
     for i in 0..total {
@@ -1902,21 +2819,38 @@ fn assemble(opts: &PdfOptions, layout: &Layout) -> Vec<u8> {
         } else {
             format!(
                 " /Annots [{}]",
-                annot_ids[i].iter().map(|id| format!("{id} 0 R")).collect::<Vec<_>>().join(" ")
+                annot_ids[i]
+                    .iter()
+                    .map(|id| format!("{id} 0 R"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
             )
         };
-        objs[page_ids[i] - 1] = Some(format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] \
+        objs[page_ids[i] - 1] = Some(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] \
              /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R{} >>",
-            num(PAGE_W), num(PAGE_H), content_ids[i], annots
-        ).into_bytes());
+                num(PAGE_W),
+                num(PAGE_H),
+                content_ids[i],
+                annots
+            )
+            .into_bytes(),
+        );
         objs[content_ids[i] - 1] = Some(stream_obj(page_streams[i].as_bytes()));
         for (j, (x1, y1, x2, y2, uri)) in page_links[i].iter().enumerate() {
-            objs[annot_ids[i][j] - 1] = Some(format!(
-                "<< /Type /Annot /Subtype /Link /Rect [{} {} {} {}] /Border [0 0 0] \
+            objs[annot_ids[i][j] - 1] = Some(
+                format!(
+                    "<< /Type /Annot /Subtype /Link /Rect [{} {} {} {}] /Border [0 0 0] \
                  /A << /S /URI /URI ({}) >> >>",
-                num(*x1), num(*y1), num(*x2), num(*y2), escape_pdf_string(uri)
-            ).into_bytes());
+                    num(*x1),
+                    num(*y1),
+                    num(*x2),
+                    num(*y2),
+                    escape_pdf_string(uri)
+                )
+                .into_bytes(),
+            );
         }
     }
 
@@ -1956,16 +2890,59 @@ fn assemble(opts: &PdfOptions, layout: &Layout) -> Vec<u8> {
 
 fn shift_op(op: &Op, dy: f32) -> Op {
     match op.clone() {
-        Op::Text { x, baseline, width, align, justify, runs } => Op::Text {
-            x, baseline: baseline + dy, width, align, justify, runs,
+        Op::Text {
+            x,
+            baseline,
+            width,
+            align,
+            justify,
+            runs,
+        } => Op::Text {
+            x,
+            baseline: baseline + dy,
+            width,
+            align,
+            justify,
+            runs,
         },
-        Op::Rect { x, y, w, h, fill, stroke, dash } => Op::Rect {
-            x, y: y + dy, w, h, fill, stroke, dash,
+        Op::Rect {
+            x,
+            y,
+            w,
+            h,
+            fill,
+            stroke,
+            dash,
+        } => Op::Rect {
+            x,
+            y: y + dy,
+            w,
+            h,
+            fill,
+            stroke,
+            dash,
         },
-        Op::Line { x1, y1, x2, y2, color, width } => Op::Line {
-            x1, y1: y1 + dy, x2, y2: y2 + dy, color, width,
+        Op::Line {
+            x1,
+            y1,
+            x2,
+            y2,
+            color,
+            width,
+        } => Op::Line {
+            x1,
+            y1: y1 + dy,
+            x2,
+            y2: y2 + dy,
+            color,
+            width,
         },
-        Op::Circle { cx, cy, r, fill } => Op::Circle { cx, cy: cy + dy, r, fill },
+        Op::Circle { cx, cy, r, fill } => Op::Circle {
+            cx,
+            cy: cy + dy,
+            r,
+            fill,
+        },
     }
 }
 
@@ -1997,8 +2974,11 @@ fn to_unicode_cmap(chars: &BTreeSet<char>) -> String {
 }
 
 fn build_outline(
-    layout: &Layout, page_ids: &[usize], root_id: usize,
-    node_ids: &[usize], objs: &mut [Option<Vec<u8>>],
+    layout: &Layout,
+    page_ids: &[usize],
+    root_id: usize,
+    node_ids: &[usize],
+    objs: &mut [Option<Vec<u8>>],
 ) {
     let marks = &layout.marks;
     // 建树：栈里是当前路径上的节点下标
@@ -2022,8 +3002,17 @@ fn build_outline(
         }
         stack.push(i);
     }
-    fn descendants(children: &[Vec<usize>], i: usize) -> usize {
-        children[i].iter().map(|&c| 1 + descendants(children, c)).sum()
+    // 子树大小逆序 DP + 兄弟位置预计算（旧版逐节点递归数后代 + 线性找位置，
+    // 标题多时 O(n²)；子节点下标恒大于父节点，逆序即拓扑序）
+    let mut subtree = vec![0usize; marks.len()];
+    for i in (0..marks.len()).rev() {
+        subtree[i] = children[i].iter().map(|&c| 1 + subtree[c]).sum();
+    }
+    let mut sibling_pos = vec![0usize; marks.len()];
+    for sibs in children.iter().chain(std::iter::once(&roots)) {
+        for (pos, &idx) in sibs.iter().enumerate() {
+            sibling_pos[idx] = pos;
+        }
     }
     let content_top_pdf = PAGE_H - CONTENT_TOP;
     for (i, mark) in marks.iter().enumerate() {
@@ -2031,7 +3020,7 @@ fn build_outline(
             Some(p) => &children[p],
             None => &roots,
         };
-        let pos = siblings.iter().position(|&s| s == i).unwrap_or(0);
+        let pos = sibling_pos[i];
         let mut dict = format!(
             "<< /Title <{}> /Parent {} 0 R /Dest [{} 0 R /XYZ {} {} null]",
             hex_utf16be_bom(&mark.title),
@@ -2051,16 +3040,21 @@ fn build_outline(
                 " /First {} 0 R /Last {} 0 R /Count {}",
                 node_ids[children[i][0]],
                 node_ids[*children[i].last().unwrap()],
-                descendants(&children, i),
+                subtree[i],
             ));
         }
         dict.push_str(" >>");
         objs[node_ids[i] - 1] = Some(dict.into_bytes());
     }
-    objs[root_id - 1] = Some(format!(
-        "<< /Type /Outlines /First {} 0 R /Last {} 0 R /Count {} >>",
-        node_ids[roots[0]], node_ids[*roots.last().unwrap()], marks.len()
-    ).into_bytes());
+    objs[root_id - 1] = Some(
+        format!(
+            "<< /Type /Outlines /First {} 0 R /Last {} 0 R /Count {} >>",
+            node_ids[roots[0]],
+            node_ids[*roots.last().unwrap()],
+            marks.len()
+        )
+        .into_bytes(),
+    );
 }
 
 #[cfg(test)]
@@ -2078,7 +3072,10 @@ mod tests {
             let after = &rest[pos..];
             match after.find('>') {
                 Some(end) => rest = &after[end + 1..],
-                None => { rest = ""; break; }
+                None => {
+                    rest = "";
+                    break;
+                }
             }
         }
         s.push_str(rest);
@@ -2089,12 +3086,13 @@ mod tests {
             if bytes[i] == b'<' && bytes.get(i + 1) != Some(&b'<') {
                 if let Some(end) = s[i..].find('>') {
                     let hex = &s[i + 1..i + end];
-                    if hex.len() >= 4 && hex.len() % 4 == 0
-                        && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    if hex.len() >= 4
+                        && hex.len().is_multiple_of(4)
+                        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                    {
                         for chunk in hex.as_bytes().chunks(4) {
-                            let code = u32::from_str_radix(
-                                std::str::from_utf8(chunk).unwrap(), 16,
-                            ).unwrap_or(0);
+                            let code = u32::from_str_radix(std::str::from_utf8(chunk).unwrap(), 16)
+                                .unwrap_or(0);
                             if code != 0xfeff {
                                 if let Some(c) = char::from_u32(code) {
                                     out.push(c);
@@ -2122,6 +3120,64 @@ mod tests {
     }
 
     #[test]
+    fn pdf_link_uri_unified_schemes() {
+        assert_eq!(
+            pdf_link_uri("https://e.com").as_deref(),
+            Some("https://e.com")
+        );
+        assert_eq!(
+            pdf_link_uri("HTTPS://e.com").as_deref(),
+            Some("HTTPS://e.com")
+        );
+        assert_eq!(pdf_link_uri("tel:+123").as_deref(), Some("tel:+123"));
+        assert_eq!(
+            pdf_link_uri("mailto:a@b.c").as_deref(),
+            Some("mailto:a@b.c")
+        );
+        assert_eq!(
+            pdf_link_uri("ftp://e.com/f").as_deref(),
+            Some("ftp://e.com/f")
+        );
+        for bad in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,x",
+            "#anchor",
+            "rel/path.md",
+            "/abs/path",
+            "https://e.com/a b",
+            "https://e.com/\n) evil",
+            "",
+        ] {
+            assert_eq!(pdf_link_uri(bad), None, "{bad:?}");
+        }
+        // 端到端：大写 scheme + tel 生成链接注释，javascript 不生成
+        let doc = reader_core::parse("[a](HTTPS://e.com) [b](tel:+123) [c](javascript:x)\n");
+        let s = String::from_utf8_lossy(&export_pdf(&doc)).into_owned();
+        assert!(s.contains("/URI (HTTPS://e.com)"), "{s}");
+        assert!(s.contains("/URI (tel:+123)"));
+        assert!(!s.contains("javascript:"));
+    }
+
+    #[test]
+    fn pdf_budget_truncates_with_notice() {
+        // 节点超限：拒绝排版，单页明示
+        let doc = Document {
+            blocks: (0..MAX_PDF_NODES + 1).map(|_| Block::Rule).collect(),
+            ..Default::default()
+        };
+        let layout = layout_document(&doc, &PdfOptions::default());
+        assert_eq!(layout.pages.len(), 1);
+        assert!(layout.truncated.as_deref().unwrap_or("").contains("拒绝"));
+        let text = extract_text(&export_pdf(&doc));
+        assert!(text.contains("已拒绝"), "{text}");
+        // 正常文档不截断
+        let layout = layout_document(&long_doc(30), &PdfOptions::default());
+        assert!(layout.truncated.is_none());
+        assert!(layout.pages.len() <= MAX_PDF_PAGES);
+    }
+
+    #[test]
     fn pdf_header_and_pages() {
         let doc = reader_core::parse("# 标题\n\n正文中文内容，测试 PDF 导出。\n");
         let pdf = export_pdf(&doc);
@@ -2140,7 +3196,11 @@ mod tests {
     fn header_footer_and_page_numbers() {
         let doc = long_doc(60);
         let layout = layout_document(&doc, &PdfOptions::default());
-        assert!(layout.pages.len() >= 3, "应跨多页，实际 {} 页", layout.pages.len());
+        assert!(
+            layout.pages.len() >= 3,
+            "应跨多页，实际 {} 页",
+            layout.pages.len()
+        );
         let pdf = export_pdf(&doc);
         let text = extract_text(&pdf);
         let total = layout.pages.len();
@@ -2170,8 +3230,10 @@ mod tests {
         assert_eq!(text.matches("页眉专用题").count(), 1);
 
         let opts = PdfOptions {
-            show_footer: false, header_on_first_page: false,
-            title: Some("页眉专用题".into()), ..Default::default()
+            show_footer: false,
+            header_on_first_page: false,
+            title: Some("页眉专用题".into()),
+            ..Default::default()
         };
         let layout = layout_document(&doc, &opts);
         let text = extract_text(&export_pdf_with_options(&doc, &opts));
@@ -2192,15 +3254,22 @@ mod tests {
         let light = String::from_utf8_lossy(&export_pdf(&doc)).into_owned();
         assert!(!light.contains("0 0 595.00 842.00 re f"));
         // 深色主题：铺背景且文字用主题色
-        let opts = PdfOptions { theme: PdfTheme::by_name("Dracula").unwrap(), ..Default::default() };
+        let opts = PdfOptions {
+            theme: PdfTheme::by_name("Dracula").unwrap(),
+            ..Default::default()
+        };
         let dark = String::from_utf8_lossy(&export_pdf_with_options(&doc, &opts)).into_owned();
-        assert!(dark.contains("0 0 595.00 842.00 re f"), "深色主题应铺满页背景");
+        assert!(
+            dark.contains("0 0 595.00 842.00 re f"),
+            "深色主题应铺满页背景"
+        );
         assert!(dark.contains(&PdfTheme::by_name("Dracula").unwrap().bg.pdf()));
     }
 
     #[test]
     fn heading_levels_numbering_and_outline() {
-        let src = "# 一级\n\n## 二级\n\n### 三级\n\n#### 四级\n\n##### 五级\n\n###### 六级\n\n正文。\n";
+        let src =
+            "# 一级\n\n## 二级\n\n### 三级\n\n#### 四级\n\n##### 五级\n\n###### 六级\n\n正文。\n";
         let doc = reader_core::parse(src);
         let pdf = export_pdf(&doc);
         let s = String::from_utf8_lossy(&pdf);
@@ -2211,15 +3280,22 @@ mod tests {
         assert!(s.contains("/PageMode /UseOutlines"));
         assert!(s.contains("2 Tr"), "标题应有伪粗体描边");
 
-        let opts = PdfOptions { heading_numbering: true, ..Default::default() };
+        let opts = PdfOptions {
+            heading_numbering: true,
+            ..Default::default()
+        };
         let text = extract_text(&export_pdf_with_options(
-            &reader_core::parse("# 甲\n\n## 乙\n\n## 丙\n\n# 丁\n\n## 戊\n"), &opts,
+            &reader_core::parse("# 甲\n\n## 乙\n\n## 丙\n\n# 丁\n\n## 戊\n"),
+            &opts,
         ));
         for num in ["1 甲", "1.1 乙", "1.2 丙", "2 丁", "2.1 戊"] {
             assert!(text.contains(num), "编号缺失 {num}: {text}");
         }
         // 关大纲
-        let opts = PdfOptions { outline: false, ..Default::default() };
+        let opts = PdfOptions {
+            outline: false,
+            ..Default::default()
+        };
         let s = String::from_utf8_lossy(&export_pdf_with_options(&doc, &opts)).into_owned();
         assert!(!s.contains("/Outlines"));
     }
@@ -2232,9 +3308,7 @@ mod tests {
         assert!(widths.iter().all(|w| *w >= 30.0));
         assert!(widths[0] > widths[1]);
 
-        let mut src = String::from(
-            "| 模块 | 对应原版 | 状态 |\n|---|---|---:|\n",
-        );
+        let mut src = String::from("| 模块 | 对应原版 | 状态 |\n|---|---|---:|\n");
         for i in 0..45 {
             src.push_str(&format!("| 模块{i} | 原版组件{i} | 完成{i} |\n"));
         }
@@ -2333,16 +3407,21 @@ mod tests {
         let layout = layout_document(&doc, &PdfOptions::default());
         let mark = layout.marks.iter().find(|m| m.title == "末尾小节").unwrap();
         // 标题所在页应包含其后正文
-        let page_text: String = layout.pages[mark.page].units.iter()
+        let page_text: String = layout.pages[mark.page]
+            .units
+            .iter()
             .flat_map(|(_, u)| u.ops.iter())
             .filter_map(|op| match op {
-                Op::Text { runs, .. } => Some(
-                    runs.iter().map(|r| r.text.as_str()).collect::<String>()
-                ),
+                Op::Text { runs, .. } => {
+                    Some(runs.iter().map(|r| r.text.as_str()).collect::<String>())
+                }
                 _ => None,
             })
             .collect();
-        assert!(page_text.contains("小节正文"), "标题与正文被拆页: {page_text}");
+        assert!(
+            page_text.contains("小节正文"),
+            "标题与正文被拆页: {page_text}"
+        );
     }
 
     #[test]
@@ -2353,8 +3432,17 @@ mod tests {
         let doc = reader_core::parse(src);
         let pdf = export_pdf(&doc);
         let text = extract_text(&pdf);
-        for needle in ["引用文字", "WARNING · 警告", "小心这个坑", "已完成事项",
-                       "待办事项", "嵌套项", "第一", "脚注内容在这里", "[1]"] {
+        for needle in [
+            "引用文字",
+            "WARNING · 警告",
+            "小心这个坑",
+            "已完成事项",
+            "待办事项",
+            "嵌套项",
+            "第一",
+            "脚注内容在这里",
+            "[1]",
+        ] {
             assert!(text.contains(needle), "缺失 {needle}: {text}");
         }
         let s = String::from_utf8_lossy(&pdf);
@@ -2371,7 +3459,10 @@ mod tests {
 
         let doc = reader_core::parse("---\ntitle: 前置标题\n---\n\n正文没有一级标题。\n");
         let text = extract_text(&export_pdf(&doc));
-        assert!(text.contains("前置标题"), "页眉应取 front matter 标题: {text}");
+        assert!(
+            text.contains("前置标题"),
+            "页眉应取 front matter 标题: {text}"
+        );
     }
 
     #[test]
@@ -2381,8 +3472,14 @@ mod tests {
         let tail = String::from_utf8_lossy(&pdf[xref_pos..]).into_owned();
         let mut lines = tail.lines();
         assert_eq!(lines.next(), Some("xref"));
-        let count: usize = lines.next().unwrap().split_whitespace()
-            .nth(1).unwrap().parse().unwrap();
+        let count: usize = lines
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
         let entries: Vec<&str> = lines.take(count).collect();
         for (i, entry) in entries.iter().enumerate().skip(1) {
             let off: usize = entry.split_whitespace().next().unwrap().parse().unwrap();

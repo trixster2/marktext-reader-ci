@@ -17,13 +17,13 @@ use eframe::egui::{
     self, text::LayoutJob, Color32, FontFamily, FontId, RichText, ScrollArea, TextFormat,
 };
 use highlight::{highlight, math_pretty, CodeColors};
-use themes::{Palette, THEMES};
 use i18n::{strings, Lang};
-use reader_core::model::{block_plain, inlines_plain, Block, Document, Inline};
-use std::collections::{HashMap, HashSet};
+use reader_core::model::{inlines_plain, Block, Document, FootnoteDef, Inline};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant, SystemTime};
+use themes::{Palette, THEMES};
 
 // 主题表见 themes.rs（33 套：原版 32 个 *.theme.css + 默认 Light）
 
@@ -36,26 +36,47 @@ struct Tab {
     undo: Vec<String>,
     redo: Vec<String>,
     disk_mtime: Option<SystemTime>,
+    /// 上次已知磁盘内容哈希（打开/保存/用户确认保留我的时更新）。
+    /// 保存前与磁盘实读哈希比对，mtime 相同但内容被外部改掉也能发现。
+    disk_hash: Option<u64>,
     changed_on_disk: bool,
     scroll_to_block: Option<usize>,
 }
 impl Tab {
     fn new(path: Option<PathBuf>, source: String) -> Self {
         let doc = reader_core::parse(&source);
-        let disk_mtime = path.as_ref().and_then(|p| std::fs::metadata(p).ok())
+        let disk_mtime = path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).ok())
             .and_then(|m| m.modified().ok());
-        Self { path, source, doc, dirty: false, undo: vec![], redo: vec![],
-               disk_mtime, changed_on_disk: false, scroll_to_block: None }
+        // path 来自打开文件时 source 即磁盘内容；无 path 则无已知磁盘版本
+        let disk_hash = path.as_ref().map(|_| content_hash(source.as_bytes()));
+        Self {
+            path,
+            source,
+            doc,
+            dirty: false,
+            undo: vec![],
+            redo: vec![],
+            disk_mtime,
+            disk_hash,
+            changed_on_disk: false,
+            scroll_to_block: None,
+        }
     }
     fn title(&self, untitled: &str) -> String {
-        self.path.as_ref()
-            .and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned())
+        self.path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| untitled.to_string())
     }
     fn set_source(&mut self, src: String, record_undo: bool) {
         if record_undo {
             self.undo.push(self.source.clone());
-            if self.undo.len() > 100 { self.undo.remove(0); }
+            if self.undo.len() > 100 {
+                self.undo.remove(0);
+            }
             self.redo.clear();
         }
         self.doc = reader_core::parse(&src);
@@ -64,10 +85,184 @@ impl Tab {
     }
 }
 
+// ---------- 数据保护纯逻辑（可测） ----------
+fn content_hash(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+/// 磁盘当前版本与已知版本的关系（保存前实读比对，不只靠 watcher/mtime）
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum DiskState {
+    Unchanged,
+    SameAsSource,
+    Changed,
+    Deleted,
+    Unknown,
+}
+
+fn disk_state(path: &Path, known_hash: Option<u64>, source: &str) -> DiskState {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let h = content_hash(&bytes);
+            if Some(h) == known_hash {
+                DiskState::Unchanged
+            } else if h == content_hash(source.as_bytes()) {
+                DiskState::SameAsSource
+            } else {
+                DiskState::Changed
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DiskState::Deleted,
+        Err(_) => DiskState::Unknown,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum SaveDecision {
+    Write,
+    RefuseConflict,
+    SkipAutosave,
+}
+
+/// 保存决策：外部已改（Changed）时手动/自动都拒绝静默覆盖，须用户在
+/// 冲突对话框选「保留我的」（确认已知磁盘版本）后才能覆盖；
+/// 文件被删/读不了时自动保存跳过，手动保存允许重建/尝试写入并暴露错误。
+fn save_decision(state: DiskState, autosave: bool, changed_on_disk: bool) -> SaveDecision {
+    if autosave && changed_on_disk {
+        return SaveDecision::SkipAutosave;
+    }
+    match state {
+        DiskState::Unchanged | DiskState::SameAsSource => SaveDecision::Write,
+        DiskState::Changed => SaveDecision::RefuseConflict,
+        DiskState::Deleted | DiskState::Unknown => {
+            if autosave {
+                SaveDecision::SkipAutosave
+            } else {
+                SaveDecision::Write
+            }
+        }
+    }
+}
+
+/// 把标签内容写到 path；只有写成功才更新 path/dirty/磁盘版本。
+/// 另存为取消或写入失败时原 path 原样保留（BUG04）。
+fn write_tab_source(tab: &mut Tab, path: PathBuf) -> std::io::Result<()> {
+    reader_core::write_atomic(&path, tab.source.as_bytes())?; // 同目录临时+rename，崩溃不截断原文件（BUG17）
+    tab.disk_hash = Some(content_hash(tab.source.as_bytes()));
+    tab.disk_mtime = std::fs::metadata(&path)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    tab.path = Some(path);
+    tab.dirty = false;
+    tab.changed_on_disk = false;
+    Ok(())
+}
+
+/// 用户选「保留我的」：把当前磁盘版本记为已知，之后的保存是知情覆盖；
+/// 此后磁盘再被外部改动，哈希比对仍会再次拦下。
+fn acknowledge_disk(tab: &mut Tab) {
+    if let Some(p) = &tab.path {
+        tab.disk_hash = std::fs::read(p).ok().map(|b| content_hash(&b));
+        tab.disk_mtime = std::fs::metadata(p).ok().and_then(|m| m.modified().ok());
+    }
+    tab.changed_on_disk = false;
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum CloseAction {
+    CloseNow,
+    Confirm,
+}
+fn close_action(dirty: bool) -> CloseAction {
+    if dirty {
+        CloseAction::Confirm
+    } else {
+        CloseAction::CloseNow
+    }
+}
+/// 关闭下标 closed 后 active 的新位置（new_len>=1，关最后一个会补未命名标签）
+fn active_after_close(active: usize, closed: usize, new_len: usize) -> usize {
+    let a = if closed < active { active - 1 } else { active };
+    a.min(new_len.saturating_sub(1))
+}
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum QuitAction {
+    Allow,
+    Confirm,
+}
+fn quit_action(any_dirty: bool, confirmed: bool) -> QuitAction {
+    if any_dirty && !confirmed {
+        QuitAction::Confirm
+    } else {
+        QuitAction::Allow
+    }
+}
+
+/// 块编辑只去掉结尾换行、保留硬换行行尾空格（BUG18）：
+/// trim_end() 会把 `foo  \n\n` 削成 `foo`，硬换行语义丢失。
+fn trim_trailing_newlines(s: &str) -> &str {
+    s.trim_end_matches(['\r', '\n'])
+}
+
+/// 脚注经 AST 序列化回 Markdown（保留粗体/链接/代码/列表等格式），
+/// 不用 block_plain 纯文本化（BUG12）。
+fn footnote_markdown(footnotes: &[FootnoteDef]) -> String {
+    if footnotes.is_empty() {
+        return String::new();
+    }
+    let md = Document {
+        blocks: vec![],
+        front_matter: None,
+        footnotes: footnotes.to_vec(),
+    }
+    .to_markdown();
+    trim_trailing_newlines(&md).to_string()
+}
+
+/// 块编辑后重组整篇：编辑块用用户输入，其余块与脚注经 AST 回导出。
+fn rebuild_source(doc: &Document, edited_idx: usize, edited_text: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(fm) = &doc.front_matter {
+        let fence = match fm.style.as_str() {
+            "+" => "+++",
+            ";" => ";;;",
+            _ => "---",
+        };
+        parts.push(format!("{fence}\n{}\n{fence}", fm.text));
+    }
+    for (i, b) in doc.blocks.iter().enumerate() {
+        if i == edited_idx {
+            parts.push(trim_trailing_newlines(edited_text).to_string());
+        } else {
+            let single = Document {
+                blocks: vec![b.clone()],
+                front_matter: None,
+                footnotes: vec![],
+            };
+            parts.push(trim_trailing_newlines(&single.to_markdown()).to_string());
+        }
+    }
+    let fns = footnote_markdown(&doc.footnotes);
+    if !fns.is_empty() {
+        parts.push(fns);
+    }
+    parts.join("\n\n") + "\n"
+}
+
 #[derive(PartialEq, Clone, Copy)]
-enum SideTab { Files, Search, Toc }
+enum SideTab {
+    Files,
+    Search,
+    Toc,
+}
 #[derive(PartialEq, Clone, Copy)]
-enum Mode { Wysiwyg, Source }
+enum Mode {
+    Wysiwyg,
+    Source,
+}
 
 struct App {
     tabs: Vec<Tab>,
@@ -116,9 +311,15 @@ struct App {
     editing_block: Option<usize>,
     block_edit_text: String,
     textures: HashMap<String, Option<egui::TextureHandle>>,
+    texture_order: VecDeque<String>, // LRU 顺序（旧->新），与 textures 同步清理
     watcher_rx: Option<Receiver<PathBuf>>,
     _watcher: Option<notify::RecommendedWatcher>,
     last_autosave: Instant,
+    /// 待确认关闭的 dirty 标签下标（保存/不保存/取消对话框）
+    pending_close: Option<usize>,
+    /// 退出保护对话框是否打开；quit_confirmed 后放行窗口关闭
+    pending_quit: bool,
+    quit_confirmed: bool,
     screenshot_path: Option<PathBuf>,
     frames: u32,
 }
@@ -127,18 +328,37 @@ impl App {
     fn new(initial: Vec<PathBuf>, screenshot_path: Option<PathBuf>) -> Self {
         let pref = prefs::Preferences::load();
         let mut app = Self {
-            tabs: vec![], active: 0, folder: None, expanded: HashSet::new(),
-            side_tab: SideTab::Files, show_sidebar: pref.show_sidebar,
-            mode: if pref.source_mode { Mode::Source } else { Mode::Wysiwyg },
-            typewriter: pref.typewriter, focus_mode: pref.focus_mode,
+            tabs: vec![],
+            active: 0,
+            folder: None,
+            expanded: HashSet::new(),
+            side_tab: SideTab::Files,
+            show_sidebar: pref.show_sidebar,
+            mode: if pref.source_mode {
+                Mode::Source
+            } else {
+                Mode::Wysiwyg
+            },
+            typewriter: pref.typewriter,
+            focus_mode: pref.focus_mode,
             theme_idx: themes::theme_index(&pref.theme_id).unwrap_or(0),
-            lang: if pref.language == "en" { Lang::En } else { Lang::Zh },
-            font_size: pref.font_size, line_height: pref.line_height,
-            max_width: pref.max_width, auto_save: pref.auto_save,
-            show_line_numbers: pref.show_line_numbers, show_settings: false, show_find: false,
-            find_text: String::new(), replace_text: String::new(),
+            lang: if pref.language == "en" {
+                Lang::En
+            } else {
+                Lang::Zh
+            },
+            font_size: pref.font_size,
+            line_height: pref.line_height,
+            max_width: pref.max_width,
+            auto_save: pref.auto_save,
+            show_line_numbers: pref.show_line_numbers,
+            show_settings: false,
+            show_find: false,
+            find_text: String::new(),
+            replace_text: String::new(),
             case_sensitive: pref.search_case_sensitive,
-            search_regex: pref.search_regex, search_whole_word: pref.search_whole_word,
+            search_regex: pref.search_regex,
+            search_whole_word: pref.search_whole_word,
             follow_system_theme: pref.follow_system_theme,
             light_theme_idx: themes::theme_index(&pref.light_theme_id)
                 .unwrap_or_else(|| themes::first_of(false)),
@@ -148,37 +368,77 @@ impl App {
             spell_no_underline: pref.spellchecker_no_underline,
             spell_lang: pref.spellchecker_language.clone(),
             spell: spell::SpellChecker::new(spell::load_custom_dictionary()),
-            show_spell_panel: false, spell_cache: None,
+            show_spell_panel: false,
+            spell_cache: None,
             show_pandoc: pref.show_pandoc_convert,
             pandoc_path: pref.pandoc_path.clone(),
             pandoc_detected: None,
-            prefs_saved: pref.clone(), prefs_dirty_since: None,
-            folder_query: String::new(), folder_results: vec![], command_open: false,
-            command_text: String::new(), recent: load_recent(), status: String::new(),
-            editing_block: None, block_edit_text: String::new(), textures: HashMap::new(),
-            watcher_rx: None, _watcher: None, last_autosave: Instant::now(),
-            screenshot_path, frames: 0,
+            prefs_saved: pref.clone(),
+            prefs_dirty_since: None,
+            folder_query: String::new(),
+            folder_results: vec![],
+            command_open: false,
+            command_text: String::new(),
+            recent: load_recent(),
+            status: String::new(),
+            editing_block: None,
+            block_edit_text: String::new(),
+            textures: HashMap::new(),
+            texture_order: VecDeque::new(),
+            watcher_rx: None,
+            _watcher: None,
+            last_autosave: Instant::now(),
+            pending_close: None,
+            pending_quit: false,
+            quit_confirmed: false,
+            screenshot_path,
+            frames: 0,
         };
         for p in initial {
-            if p.is_dir() { app.open_folder(p); }
-            else { app.open_file(p); }
+            if p.is_dir() {
+                app.open_folder(p);
+            } else {
+                app.open_file(p);
+            }
         }
         if app.tabs.is_empty() {
-            app.tabs.push(Tab::new(None, "# 未命名\n\n开始写作…\n".into()));
+            app.tabs
+                .push(Tab::new(None, "# 未命名\n\n开始写作…\n".into()));
         }
         app
     }
 
-    fn pal(&self) -> Palette { THEMES[self.theme_idx] }
+    fn pal(&self) -> Palette {
+        THEMES[self.theme_idx]
+    }
 
     fn open_file(&mut self, path: PathBuf) {
-        if let Some(i) = self.tabs.iter().position(|t| t.path.as_deref() == Some(path.as_path())) {
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| t.path.as_deref() == Some(path.as_path()))
+        {
             self.active = i;
             return;
         }
-        match std::fs::read_to_string(&path) {
-            Ok(src) => {
+        // 大文件先查大小再读（与 core/安卓共用上限，BUG32）；字节走
+        // decode_bytes，GBK/UTF-16 文件也能打开（旧版 read_to_string 直接报错）
+        let read = std::fs::metadata(&path)
+            .and_then(|m| {
+                reader_core::check_input_size(m.len() as usize)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+            })
+            .and_then(|()| std::fs::read(&path));
+        match read {
+            Ok(bytes) => {
+                let raw_hash = content_hash(&bytes);
+                let src = reader_core::decode_bytes(&bytes);
                 self.tabs.push(Tab::new(Some(path.clone()), src));
+                // disk_hash 记原始字节哈希（GBK 解码后文本哈希与磁盘字节不一致，
+                // 否则保存前冲突检查会误报外部修改）
+                if let Some(t) = self.tabs.last_mut() {
+                    t.disk_hash = Some(raw_hash);
+                }
                 self.active = self.tabs.len() - 1;
                 self.recent.retain(|p| p != &path);
                 self.recent.insert(0, path);
@@ -201,11 +461,17 @@ impl App {
     fn start_watcher(&mut self) {
         use notify::Watcher;
         let (tx, rx) = channel::<PathBuf>();
-        let mut watcher = match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-            if let Ok(ev) = res {
-                for p in ev.paths { let _ = tx.send(p); }
-            }
-        }) { Ok(w) => w, Err(_) => return };
+        let mut watcher =
+            match notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+                if let Ok(ev) = res {
+                    for p in ev.paths {
+                        let _ = tx.send(p);
+                    }
+                }
+            }) {
+                Ok(w) => w,
+                Err(_) => return,
+            };
         if let Some(f) = &self.folder {
             let _ = watcher.watch(f, notify::RecursiveMode::Recursive);
         }
@@ -223,21 +489,47 @@ impl App {
     fn poll_watcher(&mut self, ctx: &egui::Context) {
         let mut changed: Vec<PathBuf> = vec![];
         if let Some(rx) = &self.watcher_rx {
-            while let Ok(p) = rx.try_recv() { changed.push(p); }
+            // 单帧最多处理 8192 个事件，余下下一帧（事件洪水不卡死一帧）
+            while changed.len() < 8192 {
+                match rx.try_recv() {
+                    Ok(p) => changed.push(p),
+                    Err(_) => break,
+                }
+            }
         }
-        if changed.is_empty() { return; }
+        if changed.is_empty() {
+            return;
+        }
         ctx.request_repaint();
+        changed.sort();
+        changed.dedup();
         for p in changed {
             for tab in &mut self.tabs {
                 if tab.path.as_deref() == Some(p.as_path()) {
                     let mtime = std::fs::metadata(&p).ok().and_then(|m| m.modified().ok());
-                    if mtime != tab.disk_mtime {
-                        if tab.dirty {
-                            tab.changed_on_disk = true;
-                        } else if let Ok(src) = std::fs::read_to_string(&p) {
-                            tab.doc = reader_core::parse(&src);
-                            tab.source = src;
+                    // 不以 mtime 为门：外部工具保留 mtime 改内容时单靠 mtime 漏检，
+                    // 内容哈希才是判据（BUG37）；自己保存的回声哈希一致、不会误报
+                    // 内容哈希与已知版本/当前内容一致（如 touch、自己保存的回声）不算冲突
+                    match disk_state(&p, tab.disk_hash, &tab.source) {
+                        DiskState::Unchanged | DiskState::SameAsSource => {
                             tab.disk_mtime = mtime;
+                            acknowledge_disk(tab);
+                        }
+                        _ if tab.dirty => {
+                            tab.changed_on_disk = true;
+                        }
+                        _ => {
+                            let bytes = std::fs::metadata(&p)
+                                .ok()
+                                .filter(|m| reader_core::check_input_size(m.len() as usize).is_ok())
+                                .and_then(|_| std::fs::read(&p).ok());
+                            if let Some(bytes) = bytes {
+                                let src = reader_core::decode_bytes(&bytes);
+                                tab.doc = reader_core::parse(&src);
+                                tab.disk_hash = Some(content_hash(&bytes));
+                                tab.source = src;
+                                tab.disk_mtime = mtime;
+                            }
                         }
                     }
                 }
@@ -245,25 +537,164 @@ impl App {
         }
     }
 
-    fn save_active(&mut self) {
+    /// 保存指定标签，返回是否已落盘。保存前实读磁盘哈希与已知版本比对：
+    /// 外部改过则拒绝静默覆盖并弹冲突对话框（自动保存同样受此约束，BUG03）。
+    fn save_tab(&mut self, idx: usize, autosave: bool) -> bool {
         let s = strings(self.lang);
-        let tab = &mut self.tabs[self.active];
+        let Some(tab) = self.tabs.get_mut(idx) else {
+            return false;
+        };
         if tab.path.is_none() {
-            if let Some(p) = rfd::FileDialog::new().add_filter("Markdown", &["md", "markdown"])
-                .set_file_name("未命名.md").save_file() {
-                tab.path = Some(p);
-            } else { return; }
+            // 未命名：走另存为选路径（自动保存不弹框）
+            return !autosave && self.save_as_tab(idx);
         }
         let path = tab.path.clone().unwrap();
-        match std::fs::write(&path, &tab.source) {
-            Ok(()) => {
-                tab.dirty = false;
-                tab.changed_on_disk = false;
-                tab.disk_mtime = std::fs::metadata(&path).ok().and_then(|m| m.modified().ok());
-                self.status = format!("{} {}", s.saved, path.display());
+        let state = disk_state(&path, tab.disk_hash, &tab.source);
+        match save_decision(state, autosave, tab.changed_on_disk) {
+            SaveDecision::Write => {}
+            SaveDecision::RefuseConflict => {
+                tab.changed_on_disk = true;
+                self.status = if self.lang == Lang::Zh {
+                    format!(
+                        "“{}”已在磁盘上被外部修改，未覆盖；请在提示中选择重新加载或保留我的",
+                        tab.title(s.untitled)
+                    )
+                } else {
+                    format!(
+                        "“{}” changed on disk; not overwritten",
+                        tab.title(s.untitled)
+                    )
+                };
+                return false;
             }
-            Err(e) => self.status = format!("{e}"),
+            SaveDecision::SkipAutosave => {
+                if state == DiskState::Deleted {
+                    tab.changed_on_disk = true;
+                }
+                self.status = if self.lang == Lang::Zh {
+                    format!(
+                        "自动保存已跳过“{}”（磁盘版本有冲突）",
+                        tab.title(s.untitled)
+                    )
+                } else {
+                    format!(
+                        "Autosave skipped “{}” (disk conflict)",
+                        tab.title(s.untitled)
+                    )
+                };
+                return false;
+            }
         }
+        match write_tab_source(tab, path.clone()) {
+            Ok(()) => {
+                self.status = format!("{} {}", s.saved, path.display());
+                true
+            }
+            Err(e) => {
+                self.status = format!("{e}");
+                false
+            }
+        }
+    }
+
+    fn save_active(&mut self) -> bool {
+        self.save_tab(self.active, false)
+    }
+
+    /// 另存为：先选路径、写成功后才更新标签 path；取消/失败原路径不丢（BUG04）。
+    /// 用户在对话框明确选中的目标（含覆盖已有文件）视为知情，不再查冲突。
+    fn save_as_tab(&mut self, idx: usize) -> bool {
+        let s = strings(self.lang);
+        let Some(tab) = self.tabs.get(idx) else {
+            return false;
+        };
+        let default_name = tab
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "未命名.md".into());
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("Markdown", &["md", "markdown"])
+            .set_file_name(default_name);
+        if let Some(dir) = tab.path.as_ref().and_then(|p| p.parent()) {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(chosen) = dialog.save_file() else {
+            return false;
+        };
+        // 目标已在另一标签打开：拒绝，避免两标签互相静默覆盖
+        let chosen_canon = std::fs::canonicalize(&chosen).ok();
+        let dup = self.tabs.iter().enumerate().any(|(i, t)| {
+            i != idx
+                && t.path.as_ref().is_some_and(|p| {
+                    p == &chosen
+                        || (chosen_canon.is_some() && std::fs::canonicalize(p).ok() == chosen_canon)
+                })
+        });
+        if dup {
+            self.status = if self.lang == Lang::Zh {
+                format!("“{}”已在另一个标签中打开，未另存", chosen.display())
+            } else {
+                format!("“{}” is open in another tab; not saved", chosen.display())
+            };
+            return false;
+        }
+        match write_tab_source(&mut self.tabs[idx], chosen.clone()) {
+            Ok(()) => {
+                self.status = format!("{} {}", s.saved, chosen.display());
+                self.start_watcher();
+                true
+            }
+            Err(e) => {
+                self.status = format!("{e}");
+                false
+            }
+        }
+    }
+
+    fn save_as_active(&mut self) -> bool {
+        self.save_as_tab(self.active)
+    }
+
+    /// 请求关闭标签：dirty 先确认（保存/不保存/取消），干净直接关（BUG05）。
+    fn request_close(&mut self, idx: usize) {
+        match self.tabs.get(idx) {
+            Some(tab) if close_action(tab.dirty) == CloseAction::Confirm => {
+                self.pending_close = Some(idx);
+            }
+            Some(_) => self.close_tab_now(idx),
+            None => {}
+        }
+    }
+
+    fn close_tab_now(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        let was_active = idx == self.active;
+        self.tabs.remove(idx);
+        if self.tabs.is_empty() {
+            self.tabs.push(Tab::new(None, String::new()));
+        }
+        self.active = active_after_close(self.active, idx, self.tabs.len());
+        if was_active {
+            self.editing_block = None;
+        }
+        if self.pending_close == Some(idx) {
+            self.pending_close = None;
+        }
+    }
+
+    /// 保存全部 dirty 标签（退出保护用）；任一失败/取消则中止并切到该标签。
+    fn save_all_dirty(&mut self) -> bool {
+        for i in 0..self.tabs.len() {
+            if self.tabs[i].dirty && !self.save_tab(i, false) {
+                self.active = i;
+                return false;
+            }
+        }
+        true
     }
 
     fn current_prefs(&self) -> prefs::Preferences {
@@ -272,11 +703,19 @@ impl App {
             follow_system_theme: self.follow_system_theme,
             light_theme_id: THEMES[self.light_theme_idx].id.to_string(),
             dark_theme_id: THEMES[self.dark_theme_idx].id.to_string(),
-            language: if self.lang == Lang::En { "en".into() } else { "zh".into() },
-            font_size: self.font_size, line_height: self.line_height,
-            max_width: self.max_width, auto_save: self.auto_save,
-            show_line_numbers: self.show_line_numbers, show_sidebar: self.show_sidebar,
-            typewriter: self.typewriter, focus_mode: self.focus_mode,
+            language: if self.lang == Lang::En {
+                "en".into()
+            } else {
+                "zh".into()
+            },
+            font_size: self.font_size,
+            line_height: self.line_height,
+            max_width: self.max_width,
+            auto_save: self.auto_save,
+            show_line_numbers: self.show_line_numbers,
+            show_sidebar: self.show_sidebar,
+            typewriter: self.typewriter,
+            focus_mode: self.focus_mode,
             source_mode: self.mode == Mode::Source,
             spellchecker_enabled: self.spell_enabled,
             spellchecker_no_underline: self.spell_no_underline,
@@ -299,7 +738,9 @@ impl App {
         match self.prefs_dirty_since {
             None => self.prefs_dirty_since = Some(Instant::now()),
             Some(t) if t.elapsed() > Duration::from_millis(600) => {
-                if cur.save().is_ok() { self.prefs_saved = cur; }
+                if cur.save().is_ok() {
+                    self.prefs_saved = cur;
+                }
                 self.prefs_dirty_since = None;
             }
             _ => {}
@@ -317,11 +758,10 @@ impl App {
     /// Pandoc 检测结果缓存（只探一次；设置里可重新检测）。
     fn pandoc_info(&mut self) -> Option<(PathBuf, String)> {
         if self.pandoc_detected.is_none() {
-            self.pandoc_detected = Some(pandoc::detect(&self.pandoc_path)
-                .map(|exe| {
-                    let v = pandoc::version(&exe).unwrap_or_default();
-                    (exe, v)
-                }));
+            self.pandoc_detected = Some(pandoc::detect(&self.pandoc_path).map(|exe| {
+                let v = pandoc::version(&exe).unwrap_or_default();
+                (exe, v)
+            }));
         }
         self.pandoc_detected.clone().flatten()
     }
@@ -334,28 +774,52 @@ impl App {
             return;
         };
         let tab = &self.tabs[self.active];
-        let stem = tab.path.as_ref().and_then(|p| p.file_stem())
-            .map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "untitled".into());
+        let stem = tab
+            .path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "untitled".into());
         let ext = format.extension.trim_start_matches('.');
         let Some(out) = rfd::FileDialog::new()
             .add_filter(format.label, &[ext])
-            .set_file_name(format!("{stem}{}", format.extension)).save_file()
-        else { return };
+            .set_file_name(format!("{stem}{}", format.extension))
+            .save_file()
+        else {
+            return;
+        };
         let tab = &self.tabs[self.active];
         let title = tab.doc.title();
-        let resource_dir = tab.path.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()));
-        let lang = if self.lang == Lang::En { "en-US" } else { "zh-CN" };
-        match pandoc::export(&exe, &tab.source, &out, format, &pandoc::ExportOptions {
-            resource_dir: resource_dir.as_deref(),
-            title: title.as_deref(),
-            language: Some(lang),
-        }) {
+        let resource_dir = tab
+            .path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let lang = if self.lang == Lang::En {
+            "en-US"
+        } else {
+            "zh-CN"
+        };
+        match pandoc::export(
+            &exe,
+            &tab.source,
+            &out,
+            format,
+            &pandoc::ExportOptions {
+                resource_dir: resource_dir.as_deref(),
+                title: title.as_deref(),
+                language: Some(lang),
+            },
+        ) {
             Ok(warnings) => {
                 self.status = if warnings.is_empty() {
                     format!("{} {}", s.exported, out.display())
                 } else {
-                    format!("{} {}（pandoc: {}）", s.exported, out.display(),
-                        warnings.lines().next().unwrap_or(""))
+                    format!(
+                        "{} {}（pandoc: {}）",
+                        s.exported,
+                        out.display(),
+                        warnings.lines().next().unwrap_or("")
+                    )
                 };
             }
             Err(e) => self.status = format!("Pandoc: {e}"),
@@ -365,15 +829,22 @@ impl App {
     fn export(&mut self, pdf: bool) {
         let s = strings(self.lang);
         let tab = &self.tabs[self.active];
-        let stem = tab.path.as_ref().and_then(|p| p.file_stem())
-            .map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "untitled".into());
+        let stem = tab
+            .path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "untitled".into());
         let (ext, data): (&str, Vec<u8>) = if pdf {
             ("pdf", pdf::export_pdf(&tab.doc))
         } else {
             ("html", tab.doc.to_html_page().into_bytes())
         };
-        if let Some(p) = rfd::FileDialog::new().add_filter(ext.to_uppercase(), &[ext])
-            .set_file_name(format!("{stem}.{ext}")).save_file() {
+        if let Some(p) = rfd::FileDialog::new()
+            .add_filter(ext.to_uppercase(), &[ext])
+            .set_file_name(format!("{stem}.{ext}"))
+            .save_file()
+        {
             match std::fs::write(&p, data) {
                 Ok(()) => self.status = format!("{} {}", s.exported, p.display()),
                 Err(e) => self.status = format!("{e}"),
@@ -382,23 +853,50 @@ impl App {
     }
 }
 
-fn config_dir() -> PathBuf { prefs::config_dir() }
+fn config_dir() -> PathBuf {
+    prefs::config_dir()
+}
 fn load_recent() -> Vec<PathBuf> {
     std::fs::read_to_string(config_dir().join("recent.txt"))
-        .map(|s| s.lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect())
+        .map(|s| {
+            s.lines()
+                .filter(|l| !l.is_empty())
+                .map(PathBuf::from)
+                .collect()
+        })
         .unwrap_or_default()
 }
 fn save_recent(recent: &[PathBuf]) {
     let dir = config_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(dir.join("recent.txt"),
-        recent.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join("\n"));
+    let _ = std::fs::write(
+        dir.join("recent.txt"),
+        recent
+            .iter()
+            .map(|p| p.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
 }
 
 // ---------- 行内渲染 ----------
-struct InlineStyle { size: f32, bold: bool, italic: bool, color: Color32, mono: bool, strike: bool, underline: bool, spell_bad: bool }
-fn inlines_job(inlines: &[Inline], base: &InlineStyle, pal: Palette, job: &mut LayoutJob,
-               spell: Option<&spell::SpellChecker>) {
+struct InlineStyle {
+    size: f32,
+    bold: bool,
+    italic: bool,
+    color: Color32,
+    mono: bool,
+    strike: bool,
+    underline: bool,
+    spell_bad: bool,
+}
+fn inlines_job(
+    inlines: &[Inline],
+    base: &InlineStyle,
+    pal: Palette,
+    job: &mut LayoutJob,
+    spell: Option<&spell::SpellChecker>,
+) {
     for i in inlines {
         match i {
             Inline::Text(t) => match spell {
@@ -407,25 +905,90 @@ fn inlines_job(inlines: &[Inline], base: &InlineStyle, pal: Palette, job: &mut L
                 None => append(job, t, base),
             },
             Inline::Code(c) => {
-                let st = InlineStyle { mono: true, color: pal.accent, ..copy_style(base) };
+                let st = InlineStyle {
+                    mono: true,
+                    color: pal.accent,
+                    ..copy_style(base)
+                };
                 append(job, &format!(" {c} "), &st);
             }
-            Inline::Emph(c) => inlines_job(c, &InlineStyle { italic: true, ..copy_style(base) }, pal, job, spell),
-            Inline::Strong(c) => inlines_job(c, &InlineStyle { bold: true, ..copy_style(base) }, pal, job, spell),
-            Inline::Strike(c) => inlines_job(c, &InlineStyle { strike: true, ..copy_style(base) }, pal, job, spell),
-            Inline::Sup(c) => inlines_job(c, &InlineStyle { size: base.size * 0.75, ..copy_style(base) }, pal, job, spell),
-            Inline::Sub(c) => inlines_job(c, &InlineStyle { size: base.size * 0.75, ..copy_style(base) }, pal, job, spell),
+            Inline::Emph(c) => inlines_job(
+                c,
+                &InlineStyle {
+                    italic: true,
+                    ..copy_style(base)
+                },
+                pal,
+                job,
+                spell,
+            ),
+            Inline::Strong(c) => inlines_job(
+                c,
+                &InlineStyle {
+                    bold: true,
+                    ..copy_style(base)
+                },
+                pal,
+                job,
+                spell,
+            ),
+            Inline::Strike(c) => inlines_job(
+                c,
+                &InlineStyle {
+                    strike: true,
+                    ..copy_style(base)
+                },
+                pal,
+                job,
+                spell,
+            ),
+            Inline::Sup(c) => inlines_job(
+                c,
+                &InlineStyle {
+                    size: base.size * 0.75,
+                    ..copy_style(base)
+                },
+                pal,
+                job,
+                spell,
+            ),
+            Inline::Sub(c) => inlines_job(
+                c,
+                &InlineStyle {
+                    size: base.size * 0.75,
+                    ..copy_style(base)
+                },
+                pal,
+                job,
+                spell,
+            ),
             Inline::Math(m) => {
-                let st = InlineStyle { italic: true, color: pal.accent, ..copy_style(base) };
+                let st = InlineStyle {
+                    italic: true,
+                    color: pal.accent,
+                    ..copy_style(base)
+                };
                 append(job, &math_pretty(m), &st);
             }
             Inline::FootnoteRef(id) => {
-                let st = InlineStyle { size: base.size * 0.75, color: pal.accent, ..copy_style(base) };
+                let st = InlineStyle {
+                    size: base.size * 0.75,
+                    color: pal.accent,
+                    ..copy_style(base)
+                };
                 append(job, &format!("[{id}]"), &st);
             }
-            Inline::Link { children, .. } => {
-                inlines_job(children, &InlineStyle { color: pal.accent, underline: true, ..copy_style(base) }, pal, job, spell)
-            }
+            Inline::Link { children, .. } => inlines_job(
+                children,
+                &InlineStyle {
+                    color: pal.accent,
+                    underline: true,
+                    ..copy_style(base)
+                },
+                pal,
+                job,
+                spell,
+            ),
             Inline::Image { alt, .. } => append(job, &format!("▦ {}", inlines_plain(alt)), base),
             Inline::SoftBreak => append(job, " ", base),
             Inline::HardBreak => append(job, "\n", base),
@@ -433,43 +996,86 @@ fn inlines_job(inlines: &[Inline], base: &InlineStyle, pal: Palette, job: &mut L
         }
     }
 }
-const fn rgb(r: u8, g: u8, b: u8) -> Color32 { Color32::from_rgb(r, g, b) }
+const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
 
 /// 逐词渲染：保留原空白/标点，拼错的英文词标红下划线。
-fn append_spell_checked(job: &mut LayoutJob, text: &str, base: &InlineStyle,
-                        checker: &spell::SpellChecker) {
+fn append_spell_checked(
+    job: &mut LayoutJob,
+    text: &str,
+    base: &InlineStyle,
+    checker: &spell::SpellChecker,
+) {
     let mut start = 0;
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i].is_ascii_alphabetic() {
             let wstart = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'\'') { i += 1; }
-            if wstart > start { append(job, &text[start..wstart], base); }
+            while i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'\'') {
+                i += 1;
+            }
+            if wstart > start {
+                append(job, &text[start..wstart], base);
+            }
             let word = &text[wstart..i];
             let bad = !checker.is_correct(word.trim_matches('\''));
-            let st = InlineStyle { spell_bad: bad, ..copy_style(base) };
+            let st = InlineStyle {
+                spell_bad: bad,
+                ..copy_style(base)
+            };
             append(job, word, &st);
             start = i;
-        } else { i += 1; }
+        } else {
+            i += 1;
+        }
     }
-    if start < text.len() { append(job, &text[start..], base); }
+    if start < text.len() {
+        append(job, &text[start..], base);
+    }
 }
 
 fn copy_style(s: &InlineStyle) -> InlineStyle {
-    InlineStyle { size: s.size, bold: s.bold, italic: s.italic, color: s.color, mono: s.mono, strike: s.strike, underline: s.underline, spell_bad: false }
+    InlineStyle {
+        size: s.size,
+        bold: s.bold,
+        italic: s.italic,
+        color: s.color,
+        mono: s.mono,
+        strike: s.strike,
+        underline: s.underline,
+        spell_bad: false,
+    }
 }
 fn append(job: &mut LayoutJob, text: &str, st: &InlineStyle) {
-    let family = if st.mono { FontFamily::Monospace } else { FontFamily::Proportional };
-    job.append(text, 0.0, TextFormat {
-        font_id: FontId::new(st.size, family),
-        color: st.color,
-        italics: st.italic,
-        underline: if st.spell_bad { egui::Stroke::new(1.2_f32, rgb(220, 50, 50)) }
-            else if st.underline { egui::Stroke::new(1.0, st.color) } else { egui::Stroke::NONE },
-        strikethrough: if st.strike { egui::Stroke::new(1.0, st.color) } else { egui::Stroke::NONE },
-        ..Default::default()
-    });
+    let family = if st.mono {
+        FontFamily::Monospace
+    } else {
+        FontFamily::Proportional
+    };
+    job.append(
+        text,
+        0.0,
+        TextFormat {
+            font_id: FontId::new(st.size, family),
+            color: st.color,
+            italics: st.italic,
+            underline: if st.spell_bad {
+                egui::Stroke::new(1.2_f32, rgb(220, 50, 50))
+            } else if st.underline {
+                egui::Stroke::new(1.0_f32, st.color)
+            } else {
+                egui::Stroke::NONE
+            },
+            strikethrough: if st.strike {
+                egui::Stroke::new(1.0_f32, st.color)
+            } else {
+                egui::Stroke::NONE
+            },
+            ..Default::default()
+        },
+    );
     // egui 无粗体字重切换时用描边近似：LayoutJob 不支持，靠字号/颜色区分已足够；
     // 装了 CJK Bold 时在字体族里注册，strong 段落由调用方放大处理。
     let _ = st.bold;
@@ -479,11 +1085,23 @@ impl App {
     fn code_colors(&self) -> CodeColors {
         let p = self.pal();
         if p.dark {
-            CodeColors { plain: p.text, keyword: rgb(198,120,221), string: rgb(152,195,121),
-                         comment: rgb(120,130,140), number: rgb(209,154,102), ty: rgb(229,192,123) }
+            CodeColors {
+                plain: p.text,
+                keyword: rgb(198, 120, 221),
+                string: rgb(152, 195, 121),
+                comment: rgb(120, 130, 140),
+                number: rgb(209, 154, 102),
+                ty: rgb(229, 192, 123),
+            }
         } else {
-            CodeColors { plain: p.text, keyword: rgb(215,58,73), string: rgb(3,47,98),
-                         comment: rgb(106,115,125), number: rgb(0,92,197), ty: rgb(111,66,193) }
+            CodeColors {
+                plain: p.text,
+                keyword: rgb(215, 58, 73),
+                string: rgb(3, 47, 98),
+                comment: rgb(106, 115, 125),
+                number: rgb(0, 92, 197),
+                ty: rgb(111, 66, 193),
+            }
         }
     }
 
@@ -491,21 +1109,68 @@ impl App {
     fn render_block(&mut self, ui: &mut egui::Ui, block: &Block, base_dir: Option<&Path>) -> bool {
         let pal = self.pal();
         let fs = self.font_size;
-        let base = InlineStyle { size: fs, bold: false, italic: false, color: pal.text, mono: false, strike: false, underline: false, spell_bad: false };
+        let base = InlineStyle {
+            size: fs,
+            bold: false,
+            italic: false,
+            color: pal.text,
+            mono: false,
+            strike: false,
+            underline: false,
+            spell_bad: false,
+        };
         let mut clicked = false;
         match block {
             Block::Heading { level, inlines } => {
-                let size = fs * match level { 1 => 1.9, 2 => 1.55, 3 => 1.3, 4 => 1.15, _ => 1.05 };
+                let size = fs
+                    * match level {
+                        1 => 1.9,
+                        2 => 1.55,
+                        3 => 1.3,
+                        4 => 1.15,
+                        _ => 1.05,
+                    };
                 let mut job = LayoutJob::default();
-                inlines_job(inlines, &InlineStyle { size, bold: true, color: pal.heading, ..copy_style(&base) }, pal, &mut job, if self.spell_enabled && !self.spell_no_underline { Some(&self.spell) } else { None });
-                clicked = ui.add(egui::Label::new(job).sense(egui::Sense::click())).clicked();
-                if *level <= 2 { ui.separator(); }
+                inlines_job(
+                    inlines,
+                    &InlineStyle {
+                        size,
+                        bold: true,
+                        color: pal.heading,
+                        ..copy_style(&base)
+                    },
+                    pal,
+                    &mut job,
+                    if self.spell_enabled && !self.spell_no_underline {
+                        Some(&self.spell)
+                    } else {
+                        None
+                    },
+                );
+                clicked = ui
+                    .add(egui::Label::new(job).sense(egui::Sense::click()))
+                    .clicked();
+                if *level <= 2 {
+                    ui.separator();
+                }
             }
             Block::Paragraph(inlines) => {
                 // 段落内图片单独渲染
                 let mut job = LayoutJob::default();
-                inlines_job(inlines, &base, pal, &mut job, if self.spell_enabled && !self.spell_no_underline { Some(&self.spell) } else { None });
-                clicked = ui.add(egui::Label::new(job).sense(egui::Sense::click()).wrap()).clicked();
+                inlines_job(
+                    inlines,
+                    &base,
+                    pal,
+                    &mut job,
+                    if self.spell_enabled && !self.spell_no_underline {
+                        Some(&self.spell)
+                    } else {
+                        None
+                    },
+                );
+                clicked = ui
+                    .add(egui::Label::new(job).sense(egui::Sense::click()).wrap())
+                    .clicked();
                 for i in inlines {
                     if let Inline::Image { dest, alt, .. } = i {
                         self.render_image(ui, dest, &inlines_plain(alt), base_dir);
@@ -513,105 +1178,185 @@ impl App {
                 }
             }
             Block::CodeBlock { lang, code, .. } => {
-                egui::Frame::none().fill(pal.code_bg).rounding(6.0)
-                    .inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                egui::Frame::none()
+                    .fill(pal.code_bg)
+                    .rounding(6.0)
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
                         if let Some(l) = lang {
                             ui.label(RichText::new(l).small().color(pal.muted));
                         }
-                        let job = highlight(code, lang.as_deref(),
-                            FontId::new(fs * 0.88, FontFamily::Monospace), self.code_colors());
+                        let job = highlight(
+                            code,
+                            lang.as_deref(),
+                            FontId::new(fs * 0.88, FontFamily::Monospace),
+                            self.code_colors(),
+                        );
                         if self.show_line_numbers {
                             ui.horizontal_top(|ui| {
                                 let nums: String = (1..=code.lines().count().max(1))
-                                    .map(|n| n.to_string()).collect::<Vec<_>>().join("\n");
-                                ui.label(RichText::new(nums).monospace().size(fs * 0.88).color(pal.muted));
+                                    .map(|n| n.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                ui.label(
+                                    RichText::new(nums)
+                                        .monospace()
+                                        .size(fs * 0.88)
+                                        .color(pal.muted),
+                                );
                                 ui.add(egui::Label::new(job).wrap());
                             });
                         } else {
                             ui.add(egui::Label::new(job).wrap());
                         }
                     });
-                clicked = ui.interact(ui.min_rect(), ui.id().with("code"), egui::Sense::click()).clicked();
+                clicked = ui
+                    .interact(ui.min_rect(), ui.id().with("code"), egui::Sense::click())
+                    .clicked();
             }
             Block::MathBlock(m) => {
-                egui::Frame::none().fill(pal.code_bg).rounding(6.0)
-                    .inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+                egui::Frame::none()
+                    .fill(pal.code_bg)
+                    .rounding(6.0)
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
                         ui.vertical_centered(|ui| {
-                            ui.label(RichText::new(math_pretty(m)).size(fs * 1.15).italics().color(pal.text));
+                            ui.label(
+                                RichText::new(math_pretty(m))
+                                    .size(fs * 1.15)
+                                    .italics()
+                                    .color(pal.text),
+                            );
                         });
                     });
             }
             Block::Diagram { kind, code } => {
-                egui::Frame::none().fill(pal.code_bg).rounding(6.0)
-                    .inner_margin(egui::Margin::same(12)).show(ui, |ui| {
+                egui::Frame::none()
+                    .fill(pal.code_bg)
+                    .rounding(6.0)
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
                         ui.label(RichText::new(kind).small().color(pal.muted));
                         if kind == "mermaid" && !draw_mermaid(ui, code, pal, fs) {
-                            ui.label(RichText::new(code).monospace().size(fs * 0.88).color(pal.text));
+                            ui.label(
+                                RichText::new(code)
+                                    .monospace()
+                                    .size(fs * 0.88)
+                                    .color(pal.text),
+                            );
                         } else if kind != "mermaid" {
-                            ui.label(RichText::new(code).monospace().size(fs * 0.88).color(pal.text));
+                            ui.label(
+                                RichText::new(code)
+                                    .monospace()
+                                    .size(fs * 0.88)
+                                    .color(pal.text),
+                            );
                         }
                     });
             }
             Block::BlockQuote(inner) => {
                 ui.horizontal_top(|ui| {
                     ui.add_space(4.0);
-                    let (rect, _) = ui.allocate_exact_size(egui::vec2(3.0, 24.0), egui::Sense::hover());
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(3.0, 24.0), egui::Sense::hover());
                     ui.painter().rect_filled(rect, 1.0, pal.accent);
                     ui.vertical(|ui| {
-                        for b in inner { self.render_block(ui, b, base_dir); }
+                        for b in inner {
+                            self.render_block(ui, b, base_dir);
+                        }
                     });
                 });
             }
             Block::GithubAlert { kind, children } => {
                 let color = match kind.as_str() {
-                    "WARNING" | "CAUTION" => rgb(210,153,34),
-                    "IMPORTANT" => rgb(163,113,247),
-                    "TIP" => rgb(63,185,80),
+                    "WARNING" | "CAUTION" => rgb(210, 153, 34),
+                    "IMPORTANT" => rgb(163, 113, 247),
+                    "TIP" => rgb(63, 185, 80),
                     _ => pal.accent,
                 };
-                egui::Frame::none().fill(pal.panel).rounding(6.0)
-                    .stroke(egui::Stroke::new(1.0, color))
-                    .inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+                egui::Frame::none()
+                    .fill(pal.panel)
+                    .rounding(6.0)
+                    .stroke(egui::Stroke::new(1.0_f32, color))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
                         ui.label(RichText::new(kind).strong().color(color));
-                        for b in children { self.render_block(ui, b, base_dir); }
+                        for b in children {
+                            self.render_block(ui, b, base_dir);
+                        }
                     });
             }
-            Block::List { ordered, start, items } => {
+            Block::List {
+                ordered,
+                start,
+                items,
+            } => {
                 for (i, item) in items.iter().enumerate() {
                     ui.horizontal_top(|ui| {
                         if let Some(checked) = item.checked {
                             let mut c = checked;
                             ui.checkbox(&mut c, "");
                         } else if *ordered {
-                            ui.label(RichText::new(format!("{}.", start + i as u64)).color(pal.muted));
+                            ui.label(
+                                RichText::new(format!("{}.", start + i as u64)).color(pal.muted),
+                            );
                         } else {
                             ui.label(RichText::new("•").color(pal.muted));
                         }
                         ui.vertical(|ui| {
-                            for b in &item.blocks { self.render_block(ui, b, base_dir); }
+                            for b in &item.blocks {
+                                self.render_block(ui, b, base_dir);
+                            }
                         });
                     });
                 }
             }
             Block::Table { head, rows, .. } => {
-                egui::Grid::new(ui.id().with("tbl")).striped(true).show(ui, |ui| {
-                    for cell in head {
-                        let mut job = LayoutJob::default();
-                        inlines_job(cell, &InlineStyle { bold: true, ..copy_style(&base) }, pal, &mut job, if self.spell_enabled && !self.spell_no_underline { Some(&self.spell) } else { None });
-                        ui.add(egui::Label::new(job).wrap());
-                    }
-                    ui.end_row();
-                    for row in rows {
-                        for cell in row {
+                egui::Grid::new(ui.id().with("tbl"))
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for cell in head {
                             let mut job = LayoutJob::default();
-                            inlines_job(cell, &base, pal, &mut job, if self.spell_enabled && !self.spell_no_underline { Some(&self.spell) } else { None });
+                            inlines_job(
+                                cell,
+                                &InlineStyle {
+                                    bold: true,
+                                    ..copy_style(&base)
+                                },
+                                pal,
+                                &mut job,
+                                if self.spell_enabled && !self.spell_no_underline {
+                                    Some(&self.spell)
+                                } else {
+                                    None
+                                },
+                            );
                             ui.add(egui::Label::new(job).wrap());
                         }
                         ui.end_row();
-                    }
-                });
+                        for row in rows {
+                            for cell in row {
+                                let mut job = LayoutJob::default();
+                                inlines_job(
+                                    cell,
+                                    &base,
+                                    pal,
+                                    &mut job,
+                                    if self.spell_enabled && !self.spell_no_underline {
+                                        Some(&self.spell)
+                                    } else {
+                                        None
+                                    },
+                                );
+                                ui.add(egui::Label::new(job).wrap());
+                            }
+                            ui.end_row();
+                        }
+                    });
             }
-            Block::Rule => { ui.separator(); }
+            Block::Rule => {
+                ui.separator();
+            }
             Block::Html(h) => {
                 ui.label(RichText::new(h).monospace().small().color(pal.muted));
             }
@@ -621,20 +1366,97 @@ impl App {
 
     fn render_image(&mut self, ui: &mut egui::Ui, dest: &str, alt: &str, base_dir: Option<&Path>) {
         let pal = self.pal();
-        if dest.starts_with("http://") || dest.starts_with("https://") || dest.starts_with("data:") {
+        if dest.starts_with("http://") || dest.starts_with("https://") || dest.starts_with("data:")
+        {
             ui.label(RichText::new(format!("▦ {alt} ({dest})")).color(pal.muted));
             return;
         }
-        let path = base_dir.map(|d| d.join(dest)).unwrap_or_else(|| PathBuf::from(dest));
-        let key = path.to_string_lossy().into_owned();
+        let path = base_dir
+            .map(|d| d.join(dest))
+            .unwrap_or_else(|| PathBuf::from(dest));
+        // key 带文件大小+mtime：图片被外部替换后能重新解码（旧版按路径永久缓存，
+        // 连解码失败的 None 也永久缓存，文件补上后仍显示占位）
+        let meta = std::fs::metadata(&path).ok();
+        let stamp = meta
+            .as_ref()
+            .map(|m| {
+                let mt = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                format!("{}:{mt}", m.len())
+            })
+            .unwrap_or_default();
+        let key = format!("{}|{stamp}", path.to_string_lossy());
         if !self.textures.contains_key(&key) {
-            let tex = image::open(&path).ok().map(|img| {
+            // 解码预算（BUG15）：文件大小/尺寸/像素数/分配上限先查后解，
+            // 超大图不整幅进内存；纹理边长封顶 2048（显示宽远小于此）
+            const MAX_IMG_FILE: u64 = 64 * 1024 * 1024;
+            const MAX_IMG_DIM: u32 = 16_384;
+            const MAX_IMG_PIXELS: u64 = 64_000_000;
+            let tex = (|| {
+                if meta.as_ref().map(|m| m.len()).unwrap_or(u64::MAX) > MAX_IMG_FILE {
+                    return None;
+                }
+                let limits = || {
+                    let mut l = image::Limits::default();
+                    l.max_image_width = Some(MAX_IMG_DIM);
+                    l.max_image_height = Some(MAX_IMG_DIM);
+                    l.max_alloc = Some(MAX_IMG_PIXELS * 4 + 16 * 1024 * 1024);
+                    l
+                };
+                let mut probe = image::ImageReader::open(&path).ok()?;
+                probe.limits(limits());
+                let (w, h) = probe.into_dimensions().ok()?;
+                if w as u64 * h as u64 > MAX_IMG_PIXELS {
+                    return None;
+                }
+                let mut reader = image::ImageReader::open(&path).ok()?;
+                reader.limits(limits());
+                let img = reader.decode().ok()?;
+                let img = if img.width() > 2048 || img.height() > 2048 {
+                    img.thumbnail(2048, 2048)
+                } else {
+                    img
+                };
                 let img = img.to_rgba8();
                 let size = [img.width() as usize, img.height() as usize];
                 let ci = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-                ui.ctx().load_texture(&key, ci, egui::TextureOptions::LINEAR)
-            });
+                Some(
+                    ui.ctx()
+                        .load_texture(&key, ci, egui::TextureOptions::LINEAR),
+                )
+            })();
             self.textures.insert(key.clone(), tex);
+        }
+        // LRU 清理（BUG15）：条目数与总像素双上限，旧版 HashMap 只进不出，
+        // 长会话翻很多图后纹理内存无界增长
+        self.texture_order.retain(|k| k != &key);
+        self.texture_order.push_back(key.clone());
+        const MAX_TEX_ENTRIES: usize = 64;
+        const MAX_TEX_PIXELS: usize = 48_000_000; // RGBA 约 192MB 上限
+        loop {
+            let pixels: usize = self
+                .textures
+                .values()
+                .flatten()
+                .map(|t| {
+                    let s = t.size();
+                    s[0] * s[1]
+                })
+                .sum();
+            if self.textures.len() <= MAX_TEX_ENTRIES && pixels <= MAX_TEX_PIXELS {
+                break;
+            }
+            let Some(old) = self.texture_order.pop_front() else {
+                break;
+            };
+            if old == key && self.texture_order.is_empty() {
+                break;
+            }
+            self.textures.remove(&old);
         }
         match self.textures.get(&key) {
             Some(Some(tex)) => {
@@ -643,7 +1465,9 @@ impl App {
                 let scale = (max_w / size.x).min(1.0);
                 ui.image((tex.id(), size * scale));
             }
-            _ => { ui.label(RichText::new(format!("▦ {alt}")).color(pal.muted)); }
+            _ => {
+                ui.label(RichText::new(format!("▦ {alt}")).color(pal.muted));
+            }
         }
     }
 }
@@ -658,21 +1482,31 @@ fn draw_mermaid(ui: &mut egui::Ui, code: &str, pal: Palette, fs: f32) -> bool {
         let tok = tok.trim().trim_end_matches(';');
         let (id, label) = if let Some(open) = tok.find(['[', '(', '{']) {
             let close = tok.rfind([']', ')', '}']).unwrap_or(tok.len());
-            (tok[..open].trim().to_string(), tok[open + 1..close].trim_matches('"').to_string())
+            (
+                tok[..open].trim().to_string(),
+                tok[open + 1..close].trim_matches('"').to_string(),
+            )
         } else {
             (tok.to_string(), tok.to_string())
         };
         if !id.is_empty() && !nodes.iter().any(|(n, _)| n == &id) {
             nodes.push((id.clone(), label));
         } else if let Some(n) = nodes.iter_mut().find(|(n, _)| n == &id) {
-            if n.1 == n.0 && label != id { n.1 = label; }
+            if n.1 == n.0 && label != id {
+                n.1 = label;
+            }
         }
         id
     };
     for line in code.lines() {
         let line = line.trim();
-        if line.starts_with("graph") || line.starts_with("flowchart") { is_flow = true; continue; }
-        if line.is_empty() || line.starts_with("%%") { continue; }
+        if line.starts_with("graph") || line.starts_with("flowchart") {
+            is_flow = true;
+            continue;
+        }
+        if line.is_empty() || line.starts_with("%%") {
+            continue;
+        }
         for sep in ["-->", "---", "==>", "-.->"] {
             if let Some(pos) = line.find(sep) {
                 let (l, r) = (&line[..pos], &line[pos + sep.len()..]);
@@ -681,22 +1515,30 @@ fn draw_mermaid(ui: &mut egui::Ui, code: &str, pal: Palette, fs: f32) -> bool {
                         Some(end) => (r2[..end].to_string(), &r2[end + 1..]),
                         None => (String::new(), r),
                     }
-                } else { (String::new(), r) };
+                } else {
+                    (String::new(), r)
+                };
                 let a = node(&mut nodes, l);
                 let b = node(&mut nodes, r);
-                if !a.is_empty() && !b.is_empty() { edges.push((a, b, edge_label)); }
+                if !a.is_empty() && !b.is_empty() {
+                    edges.push((a, b, edge_label));
+                }
                 break;
             }
         }
     }
-    if !is_flow || nodes.is_empty() { return false; }
+    if !is_flow || nodes.is_empty() {
+        return false;
+    }
     // 按拓扑层级纵向排：无入边为第 0 层
     let mut level: HashMap<String, usize> = nodes.iter().map(|(id, _)| (id.clone(), 0)).collect();
     for _ in 0..nodes.len() {
         for (a, b, _) in &edges {
             let la = level.get(a).copied().unwrap_or(0);
             let e = level.entry(b.clone()).or_insert(0);
-            if *e <= la { *e = la + 1; }
+            if *e <= la {
+                *e = la + 1;
+            }
         }
     }
     let max_level = level.values().max().copied().unwrap_or(0);
@@ -711,11 +1553,25 @@ fn draw_mermaid(ui: &mut egui::Ui, code: &str, pal: Palette, fs: f32) -> bool {
         for (i, (id, label)) in row.iter().enumerate() {
             let cx = rect.left() + width * (i as f32 + 1.0) / (row.len() as f32 + 1.0);
             let cy = rect.top() + 8.0 + row_h * lv as f32 + row_h / 2.0;
-            let bw = (label.chars().count() as f32 * fs * 0.75 + 28.0).min(width / row.len() as f32 - 12.0).max(64.0);
-            let box_rect = egui::Rect::from_center_size(egui::pos2(cx, cy), egui::vec2(bw, fs * 1.9));
-            painter.rect(box_rect, 6.0, pal.panel, egui::Stroke::new(1.2, pal.accent), egui::StrokeKind::Outside);
-            painter.text(box_rect.center(), egui::Align2::CENTER_CENTER, label,
-                FontId::new(fs * 0.9, FontFamily::Proportional), pal.text);
+            let bw = (label.chars().count() as f32 * fs * 0.75 + 28.0)
+                .min(width / row.len() as f32 - 12.0)
+                .max(64.0);
+            let box_rect =
+                egui::Rect::from_center_size(egui::pos2(cx, cy), egui::vec2(bw, fs * 1.9));
+            painter.rect(
+                box_rect,
+                6.0,
+                pal.panel,
+                egui::Stroke::new(1.2_f32, pal.accent),
+                egui::StrokeKind::Outside,
+            );
+            painter.text(
+                box_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                FontId::new(fs * 0.9, FontFamily::Proportional),
+                pal.text,
+            );
             centers.insert(id.clone(), box_rect.center());
         }
     }
@@ -723,11 +1579,16 @@ fn draw_mermaid(ui: &mut egui::Ui, code: &str, pal: Palette, fs: f32) -> bool {
         if let (Some(&pa), Some(&pb)) = (centers.get(a), centers.get(b)) {
             let from = egui::pos2(pa.x, pa.y + fs * 0.95);
             let to = egui::pos2(pb.x, pb.y - fs * 0.95);
-            painter.line_segment([from, to], egui::Stroke::new(1.2, pal.muted));
+            painter.line_segment([from, to], egui::Stroke::new(1.2_f32, pal.muted));
             painter.circle_filled(to, 3.0, pal.muted);
             if !label.is_empty() {
-                painter.text((from + to.to_vec2()) / 2.0, egui::Align2::CENTER_CENTER, label,
-                    FontId::new(fs * 0.75, FontFamily::Proportional), pal.muted);
+                painter.text(
+                    (from + to.to_vec2()) / 2.0,
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    FontId::new(fs * 0.75, FontFamily::Proportional),
+                    pal.muted,
+                );
             }
         }
     }
@@ -737,67 +1598,207 @@ fn draw_mermaid(ui: &mut egui::Ui, code: &str, pal: Palette, fs: f32) -> bool {
 // ---------- 文件树 ----------
 fn list_dir(path: &Path) -> Vec<PathBuf> {
     let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
-        .map(|rd| rd.flatten().map(|e| e.path())
-            .filter(|p| !p.file_name().map(|n| n.to_string_lossy().starts_with('.')).unwrap_or(false))
-            .collect())
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    !p.file_name()
+                        .map(|n| n.to_string_lossy().starts_with('.'))
+                        .unwrap_or(false)
+                })
+                .collect()
+        })
         .unwrap_or_default();
-    entries.sort_by_key(|p| (!p.is_dir(), p.file_name().map(|n| n.to_string_lossy().to_lowercase())));
+    entries.sort_by_key(|p| {
+        (
+            !p.is_dir(),
+            p.file_name().map(|n| n.to_string_lossy().to_lowercase()),
+        )
+    });
     entries
 }
 fn is_markdown(p: &Path) -> bool {
-    p.extension().map(|e| ["md", "markdown", "mdown", "txt"].contains(&e.to_string_lossy().to_lowercase().as_str()))
+    p.extension()
+        .map(|e| {
+            ["md", "markdown", "mdown", "txt"]
+                .contains(&e.to_string_lossy().to_lowercase().as_str())
+        })
         .unwrap_or(false)
 }
+fn is_symlink(p: &Path) -> bool {
+    std::fs::symlink_metadata(p)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+const MAX_TREE_DEPTH: usize = 32;
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum TreeDir {
+    Expand,
+    Symlink,
+    TooDeep,
+    Cycle,
+}
+
+/// 文件树目录可否展开：符号链接目录不跟随（防 a->.. 成环无限递归，BUG14），
+/// 另有深度上限与祖先 canonical 去重兜底（bind mount 等）。
+fn tree_dir_action(path: &Path, depth: usize, ancestors: &[PathBuf]) -> TreeDir {
+    if is_symlink(path) {
+        TreeDir::Symlink
+    } else if depth >= MAX_TREE_DEPTH {
+        TreeDir::TooDeep
+    } else if std::fs::canonicalize(path)
+        .map(|c| ancestors.contains(&c))
+        .unwrap_or(false)
+    {
+        TreeDir::Cycle
+    } else {
+        TreeDir::Expand
+    }
+}
+
 fn collect_md_files(root: &Path, out: &mut Vec<PathBuf>, depth: usize) {
-    if depth > 6 || out.len() > 2000 { return; }
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    collect_md_files_inner(root, out, depth, &mut visited);
+}
+
+fn collect_md_files_inner(
+    root: &Path,
+    out: &mut Vec<PathBuf>,
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
+) {
+    if depth > 6 || out.len() > 2000 {
+        return;
+    }
+    // canonical visited 去重：同一真实目录只扫一次，符号链接环/别名不重复不无限
+    if let Ok(canon) = std::fs::canonicalize(root) {
+        if !visited.insert(canon) {
+            return;
+        }
+    }
     for p in list_dir(root) {
-        if p.is_dir() { collect_md_files(&p, out, depth + 1); }
-        else if is_markdown(&p) { out.push(p); }
+        if p.is_dir() {
+            // 不跟随符号链接目录（根目录是用户显式打开的，不在此列）
+            if !is_symlink(&p) {
+                collect_md_files_inner(&p, out, depth + 1, visited);
+            }
+        } else if is_markdown(&p) {
+            out.push(p);
+        }
     }
 }
 
 impl App {
-    fn file_tree(&mut self, ui: &mut egui::Ui, dir: &Path, depth: usize) {
+    fn file_tree(
+        &mut self,
+        ui: &mut egui::Ui,
+        dir: &Path,
+        depth: usize,
+        ancestors: &mut Vec<PathBuf>,
+    ) {
         for path in list_dir(dir) {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
             if path.is_dir() {
-                let open = self.expanded.contains(&path);
-                let resp = ui.horizontal(|ui| {
-                    ui.add_space(depth as f32 * 14.0);
-                    ui.selectable_label(false, format!("{} ▣ {}", if open { "▾" } else { "▸" }, name))
-                }).inner;
-                if resp.clicked() {
-                    if open { self.expanded.remove(&path); } else { self.expanded.insert(path.clone()); }
+                let action = tree_dir_action(&path, depth, ancestors);
+                let expandable = action == TreeDir::Expand;
+                let open = expandable && self.expanded.contains(&path);
+                let mark = match action {
+                    TreeDir::Symlink => " ↗",
+                    TreeDir::TooDeep | TreeDir::Cycle => " …",
+                    TreeDir::Expand => "",
+                };
+                let resp = ui
+                    .horizontal(|ui| {
+                        ui.add_space(depth as f32 * 14.0);
+                        ui.selectable_label(
+                            false,
+                            format!("{} ▣ {}{}", if open { "▾" } else { "▸" }, name, mark),
+                        )
+                    })
+                    .inner;
+                if resp.clicked() && expandable {
+                    if open {
+                        self.expanded.remove(&path);
+                    } else {
+                        self.expanded.insert(path.clone());
+                    }
                 }
-                if self.expanded.contains(&path) {
-                    self.file_tree(ui, &path.clone(), depth + 1);
+                if open {
+                    if let Ok(canon) = std::fs::canonicalize(&path) {
+                        ancestors.push(canon);
+                        self.file_tree(ui, &path.clone(), depth + 1, ancestors);
+                        ancestors.pop();
+                    }
                 }
             } else if is_markdown(&path) {
-                let is_active = self.tabs.get(self.active)
-                    .map(|t| t.path.as_deref() == Some(path.as_path())).unwrap_or(false);
-                let resp = ui.horizontal(|ui| {
-                    ui.add_space(depth as f32 * 14.0 + 14.0);
-                    ui.selectable_label(is_active, format!("▤ {name}"))
-                }).inner;
-                if resp.clicked() { self.open_file(path.clone()); }
+                let is_active = self
+                    .tabs
+                    .get(self.active)
+                    .map(|t| t.path.as_deref() == Some(path.as_path()))
+                    .unwrap_or(false);
+                let resp = ui
+                    .horizontal(|ui| {
+                        ui.add_space(depth as f32 * 14.0 + 14.0);
+                        ui.selectable_label(is_active, format!("▤ {name}"))
+                    })
+                    .inner;
+                if resp.clicked() {
+                    self.open_file(path.clone());
+                }
             }
         }
     }
 
     fn folder_search(&mut self) {
         self.folder_results.clear();
-        let (Some(folder), q) = (self.folder.clone(), self.folder_query.clone()) else { return };
-        if q.is_empty() { return; }
+        let (Some(folder), q) = (self.folder.clone(), self.folder_query.clone()) else {
+            return;
+        };
+        if q.is_empty() {
+            return;
+        }
+        // 正则只编译一次（旧版每个文件重编译一遍，BUG19）；不合法时明示
+        // 错误而不是静默零结果
+        let re = match search::compile(&q, self.search_options()) {
+            Ok(re) => re,
+            Err(e) => {
+                self.status = if self.lang == Lang::Zh {
+                    format!("搜索表达式不合法：{e}")
+                } else {
+                    format!("Invalid search pattern: {e}")
+                };
+                return;
+            }
+        };
         let mut files = vec![];
         collect_md_files(&folder, &mut files, 0);
         for f in files {
-            if let Ok(text) = std::fs::read_to_string(&f) {
-                let re = search::compile(&q, self.search_options()).ok();
-                for (i, line) in text.lines().enumerate() {
-                    let hit = re.as_ref().map(|r| r.is_match(line)).unwrap_or(false);
-                    if hit {
-                        self.folder_results.push((f.clone(), i + 1, line.trim().chars().take(90).collect()));
-                        if self.folder_results.len() >= 300 { return; }
+            // 跳过超大文件；字节走 decode_bytes，GBK 文件也能被搜到（BUG34，
+            // 旧版 read_to_string 对 GBK 直接失败、整文件漏检）
+            let Ok(meta) = std::fs::metadata(&f) else {
+                continue;
+            };
+            if reader_core::check_input_size(meta.len() as usize).is_err() {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&f) else {
+                continue;
+            };
+            let text = reader_core::decode_bytes_cow(&bytes);
+            for (i, line) in text.lines().enumerate() {
+                if re.is_match(line) {
+                    self.folder_results.push((
+                        f.clone(),
+                        i + 1,
+                        line.trim().chars().take(90).collect(),
+                    ));
+                    if self.folder_results.len() >= 300 {
+                        return;
                     }
                 }
             }
@@ -805,27 +1806,14 @@ impl App {
     }
 
     fn apply_block_edit(&mut self) {
-        let Some(idx) = self.editing_block.take() else { return };
+        let Some(idx) = self.editing_block.take() else {
+            return;
+        };
+        // 以块为单位重组：其余块与脚注经 AST 回导出（脚注保留格式，BUG12），
+        // 编辑块用用户输入的 Markdown
+        let text = self.block_edit_text.clone();
         let tab = &mut self.tabs[self.active];
-        // 以块为单位重组：其余块经 AST 回导出，编辑块用用户输入的 Markdown
-        let mut parts: Vec<String> = Vec::new();
-        if let Some(fm) = &tab.doc.front_matter {
-            let fence = match fm.style.as_str() { "+" => "+++", ";" => ";;;", _ => "---" };
-            parts.push(format!("{fence}\n{}\n{fence}", fm.text));
-        }
-        for (i, b) in tab.doc.blocks.iter().enumerate() {
-            if i == idx {
-                parts.push(self.block_edit_text.trim_end().to_string());
-            } else {
-                let single = Document { blocks: vec![b.clone()], front_matter: None, footnotes: vec![] };
-                parts.push(single.to_markdown().trim_end().to_string());
-            }
-        }
-        for f in &tab.doc.footnotes {
-            let inner = f.children.iter().map(block_plain).collect::<Vec<_>>().join(" ");
-            parts.push(format!("[^{}]: {}", f.id, inner));
-        }
-        let src = parts.join("\n\n") + "\n";
+        let src = rebuild_source(&tab.doc, idx, &text);
         tab.set_source(src, true);
     }
 
@@ -853,7 +1841,9 @@ impl eframe::App for App {
                     if let egui::Event::Screenshot { image, .. } = ev {
                         let [w, h] = image.size;
                         let mut buf = Vec::with_capacity(w * h * 4);
-                        for px in &image.pixels { buf.extend_from_slice(&px.to_array()); }
+                        for px in &image.pixels {
+                            buf.extend_from_slice(&px.to_array());
+                        }
                         if let Some(img) = image::RgbaImage::from_raw(w as u32, h as u32, buf) {
                             let _ = img.save(&path);
                         }
@@ -866,13 +1856,21 @@ impl eframe::App for App {
         self.poll_watcher(ctx);
         if self.follow_system_theme {
             let dark = ctx.system_theme() == Some(egui::Theme::Dark);
-            self.theme_idx = if dark { self.dark_theme_idx } else { self.light_theme_idx };
+            self.theme_idx = if dark {
+                self.dark_theme_idx
+            } else {
+                self.light_theme_idx
+            };
         }
         self.persist_prefs();
         let pal = self.pal();
         let s = strings(self.lang);
         // 主题
-        let mut visuals = if pal.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+        let mut visuals = if pal.dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        };
         visuals.panel_fill = pal.panel;
         visuals.window_fill = pal.bg;
         visuals.extreme_bg_color = pal.code_bg;
@@ -883,28 +1881,58 @@ impl eframe::App for App {
         ctx.set_visuals(visuals);
         ctx.set_pixels_per_point(1.0);
 
-        // 自动保存
+        // 退出保护：有 dirty 标签时拦截窗口关闭，弹保存/不保存/取消（BUG05）
+        if ctx.input(|i| i.viewport().close_requested())
+            && quit_action(self.tabs.iter().any(|t| t.dirty), self.quit_confirmed)
+                == QuitAction::Confirm
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending_quit = true;
+        }
+
+        // 自动保存：所有标签（旧版只存 active，后台标签改动永不落盘，BUG16）；
+        // 逐个走 save_tab 的磁盘冲突检查，changed_on_disk 时绝不覆盖（BUG03）
         if self.auto_save && self.last_autosave.elapsed() > Duration::from_secs(5) {
             self.last_autosave = Instant::now();
-            if self.tabs[self.active].dirty && self.tabs[self.active].path.is_some() {
-                self.save_active();
+            for idx in 0..self.tabs.len() {
+                let t = &self.tabs[idx];
+                if t.dirty && !t.changed_on_disk && t.path.is_some() {
+                    self.save_tab(idx, true);
+                }
             }
         }
 
         // 快捷键
         let (ctrl_s, ctrl_f, ctrl_p, ctrl_n, ctrl_o, ctrl_z, ctrl_y) = ctx.input(|i| {
             let m = i.modifiers;
-            (m.ctrl && i.key_pressed(egui::Key::S), m.ctrl && i.key_pressed(egui::Key::F),
-             m.ctrl && i.key_pressed(egui::Key::P), m.ctrl && i.key_pressed(egui::Key::N),
-             m.ctrl && i.key_pressed(egui::Key::O), m.ctrl && i.key_pressed(egui::Key::Z),
-             m.ctrl && i.key_pressed(egui::Key::Y))
+            (
+                m.ctrl && i.key_pressed(egui::Key::S),
+                m.ctrl && i.key_pressed(egui::Key::F),
+                m.ctrl && i.key_pressed(egui::Key::P),
+                m.ctrl && i.key_pressed(egui::Key::N),
+                m.ctrl && i.key_pressed(egui::Key::O),
+                m.ctrl && i.key_pressed(egui::Key::Z),
+                m.ctrl && i.key_pressed(egui::Key::Y),
+            )
         });
-        if ctrl_s { self.save_active(); }
-        if ctrl_f { self.show_find = !self.show_find; }
-        if ctrl_p { self.command_open = !self.command_open; }
-        if ctrl_n { self.tabs.push(Tab::new(None, String::new())); self.active = self.tabs.len() - 1; }
+        if ctrl_s {
+            self.save_active();
+        }
+        if ctrl_f {
+            self.show_find = !self.show_find;
+        }
+        if ctrl_p {
+            self.command_open = !self.command_open;
+        }
+        if ctrl_n {
+            self.tabs.push(Tab::new(None, String::new()));
+            self.active = self.tabs.len() - 1;
+        }
         if ctrl_o {
-            if let Some(p) = rfd::FileDialog::new().add_filter("Markdown", &["md", "markdown", "txt"]).pick_file() {
+            if let Some(p) = rfd::FileDialog::new()
+                .add_filter("Markdown", &["md", "markdown", "txt"])
+                .pick_file()
+            {
                 self.open_file(p);
             }
         }
@@ -937,44 +1965,56 @@ impl eframe::App for App {
                         ui.close();
                     }
                     if ui.button(s.open_file).clicked() {
-                        if let Some(p) = rfd::FileDialog::new().add_filter("Markdown", &["md", "markdown", "txt"]).pick_file() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("Markdown", &["md", "markdown", "txt"])
+                            .pick_file()
+                        {
                             self.open_file(p);
                         }
                         ui.close();
                     }
                     if ui.button(s.open_folder).clicked() {
-                        if let Some(p) = rfd::FileDialog::new().pick_folder() { self.open_folder(p); }
+                        if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                            self.open_folder(p);
+                        }
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button(s.save).clicked() { self.save_active(); ui.close(); }
-                    if ui.button(s.save_as).clicked() {
-                        self.tabs[self.active].path = None;
+                    if ui.button(s.save).clicked() {
                         self.save_active();
                         ui.close();
                     }
+                    if ui.button(s.save_as).clicked() {
+                        // 先选路径、成功才换 path；取消不丢原路径（BUG04）
+                        self.save_as_active();
+                        ui.close();
+                    }
                     ui.separator();
-                    if ui.button(s.export_html).clicked() { self.export(false); ui.close(); }
-                    if ui.button(s.export_pdf).clicked() { self.export(true); ui.close(); }
+                    if ui.button(s.export_html).clicked() {
+                        self.export(false);
+                        ui.close();
+                    }
+                    if ui.button(s.export_pdf).clicked() {
+                        self.export(true);
+                        ui.close();
+                    }
                     if self.show_pandoc {
-                        ui.menu_button(s.pandoc_convert, |ui| {
-                            match self.pandoc_info() {
-                                Some((_, version)) => {
-                                    ui.label(RichText::new(version).small().color(pal.muted));
-                                    ui.separator();
-                                    for f in pandoc::FORMATS {
-                                        if ui.button(f.label).clicked() {
-                                            self.export_pandoc(f);
-                                            ui.close();
-                                        }
-                                    }
-                                }
-                                None => {
-                                    ui.label(s.pandoc_not_found);
-                                    if ui.button(s.preferences).clicked() {
-                                        self.show_settings = true;
+                        ui.menu_button(s.pandoc_convert, |ui| match self.pandoc_info() {
+                            Some((_, version)) => {
+                                ui.label(RichText::new(version).small().color(pal.muted));
+                                ui.separator();
+                                for f in pandoc::FORMATS {
+                                    if ui.button(f.label).clicked() {
+                                        self.export_pandoc(f);
                                         ui.close();
                                     }
+                                }
+                            }
+                            None => {
+                                ui.label(s.pandoc_not_found);
+                                if ui.button(s.preferences).clicked() {
+                                    self.show_settings = true;
+                                    ui.close();
                                 }
                             }
                         });
@@ -989,12 +2029,22 @@ impl eframe::App for App {
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button(s.preferences).clicked() { self.show_settings = true; ui.close(); }
+                    if ui.button(s.preferences).clicked() {
+                        self.show_settings = true;
+                        ui.close();
+                    }
                     if !self.recent.is_empty() {
                         ui.separator();
                         ui.label(s.recent);
                         for p in self.recent.clone() {
-                            if ui.button(p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).clicked() {
+                            if ui
+                                .button(
+                                    p.file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_default(),
+                                )
+                                .clicked()
+                            {
                                 self.open_file(p);
                                 ui.close();
                             }
@@ -1002,19 +2052,45 @@ impl eframe::App for App {
                     }
                 });
                 ui.menu_button(s.edit, |ui| {
-                    if ui.button(s.spell_panel).clicked() { self.show_spell_panel = true; ui.close(); }
-                    if ui.button(s.find).clicked() { self.show_find = true; ui.close(); }
+                    if ui.button(s.spell_panel).clicked() {
+                        self.show_spell_panel = true;
+                        ui.close();
+                    }
+                    if ui.button(s.find).clicked() {
+                        self.show_find = true;
+                        ui.close();
+                    }
                     if ui.button(s.find_in_folder).clicked() {
-                        self.show_sidebar = true; self.side_tab = SideTab::Search; ui.close();
+                        self.show_sidebar = true;
+                        self.side_tab = SideTab::Search;
+                        ui.close();
                     }
                 });
                 ui.menu_button(s.format, |ui| {
-                    if ui.button(s.bold).clicked() { self.wrap_selection("**", "**"); ui.close(); }
-                    if ui.button(s.italic).clicked() { self.wrap_selection("*", "*"); ui.close(); }
-                    if ui.button(s.strike).clicked() { self.wrap_selection("~~", "~~"); ui.close(); }
-                    if ui.button(s.inline_code).clicked() { self.wrap_selection("`", "`"); ui.close(); }
-                    if ui.button(s.heading).clicked() { self.wrap_selection("## ", ""); ui.close(); }
-                    if ui.button(s.quote).clicked() { self.wrap_selection("> ", ""); ui.close(); }
+                    if ui.button(s.bold).clicked() {
+                        self.wrap_selection("**", "**");
+                        ui.close();
+                    }
+                    if ui.button(s.italic).clicked() {
+                        self.wrap_selection("*", "*");
+                        ui.close();
+                    }
+                    if ui.button(s.strike).clicked() {
+                        self.wrap_selection("~~", "~~");
+                        ui.close();
+                    }
+                    if ui.button(s.inline_code).clicked() {
+                        self.wrap_selection("`", "`");
+                        ui.close();
+                    }
+                    if ui.button(s.heading).clicked() {
+                        self.wrap_selection("## ", "");
+                        ui.close();
+                    }
+                    if ui.button(s.quote).clicked() {
+                        self.wrap_selection("> ", "");
+                        ui.close();
+                    }
                 });
                 ui.menu_button(s.view, |ui| {
                     ui.checkbox(&mut self.show_sidebar, s.sidebar);
@@ -1024,20 +2100,31 @@ impl eframe::App for App {
                     }
                     ui.checkbox(&mut self.typewriter, s.typewriter);
                     ui.checkbox(&mut self.focus_mode, s.focus);
-                    if ui.button(s.zoom_in).clicked() { self.font_size = (self.font_size + 1.0).min(28.0); }
-                    if ui.button(s.zoom_out).clicked() { self.font_size = (self.font_size - 1.0).max(11.0); }
+                    if ui.button(s.zoom_in).clicked() {
+                        self.font_size = (self.font_size + 1.0).min(28.0);
+                    }
+                    if ui.button(s.zoom_out).clicked() {
+                        self.font_size = (self.font_size - 1.0).max(11.0);
+                    }
                 });
                 ui.menu_button(s.theme, |ui| {
                     ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
                         for dark in [false, true] {
-                            ui.label(RichText::new(if dark { s.dark } else { s.light })
-                                .small().color(pal.muted));
-                            for (i, t) in THEMES.iter().enumerate().filter(|(_, t)| t.dark == dark) {
+                            ui.label(
+                                RichText::new(if dark { s.dark } else { s.light })
+                                    .small()
+                                    .color(pal.muted),
+                            );
+                            for (i, t) in THEMES.iter().enumerate().filter(|(_, t)| t.dark == dark)
+                            {
                                 if ui.selectable_label(self.theme_idx == i, t.name).clicked() {
                                     self.theme_idx = i;
                                     self.follow_system_theme = false;
-                                    if dark { self.dark_theme_idx = i; }
-                                    else { self.light_theme_idx = i; }
+                                    if dark {
+                                        self.dark_theme_idx = i;
+                                    } else {
+                                        self.light_theme_idx = i;
+                                    }
                                     ui.close();
                                 }
                             }
@@ -1055,22 +2142,26 @@ impl eframe::App for App {
                 let mut close: Option<usize> = None;
                 for i in 0..self.tabs.len() {
                     let title = self.tabs[i].title(s.untitled);
-                    let label = if self.tabs[i].dirty { format!("● {title}") } else { title };
+                    let label = if self.tabs[i].dirty {
+                        format!("● {title}")
+                    } else {
+                        title
+                    };
                     if ui.selectable_label(self.active == i, label).clicked() {
                         self.active = i;
                         self.editing_block = None;
                     }
-                    if ui.small_button("✕").on_hover_text(s.close_tab).clicked() { close = Some(i); }
+                    if ui.small_button("✕").on_hover_text(s.close_tab).clicked() {
+                        close = Some(i);
+                    }
                 }
                 if ui.small_button("+").clicked() {
                     self.tabs.push(Tab::new(None, String::new()));
                     self.active = self.tabs.len() - 1;
                 }
                 if let Some(i) = close {
-                    if self.tabs.len() > 1 {
-                        self.tabs.remove(i);
-                        self.active = self.active.min(self.tabs.len() - 1);
-                    }
+                    // dirty 标签先确认保存/不保存/取消，不直接丢弃（BUG05）
+                    self.request_close(i);
                 }
             });
         });
@@ -1081,24 +2172,46 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.label(format!("{} {}", s.words, tab.doc.word_count()));
                 ui.separator();
-                ui.label(format!("{} {}", s.characters, tab.source.chars().filter(|c| !c.is_whitespace()).count()));
+                ui.label(format!(
+                    "{} {}",
+                    s.characters,
+                    tab.source.chars().filter(|c| !c.is_whitespace()).count()
+                ));
                 ui.separator();
                 ui.label(format!("{} {}", s.paragraphs, tab.doc.blocks.len()));
                 ui.separator();
-                ui.label(if self.mode == Mode::Source { s.source_mode } else { s.reading });
+                ui.label(if self.mode == Mode::Source {
+                    s.source_mode
+                } else {
+                    s.reading
+                });
                 if self.spell_enabled {
                     let hash = source_hash(&tab.source);
                     if self.spell_cache.as_ref().map(|(h, _)| *h) != Some(hash) {
                         let found = self.spell.check_text(&tab.source);
                         self.spell_cache = Some((hash, found));
                     }
-                    let bad: usize = self.spell_cache.as_ref().unwrap().1
-                        .iter().map(|(_, n)| n).sum();
+                    let bad: usize = self
+                        .spell_cache
+                        .as_ref()
+                        .unwrap()
+                        .1
+                        .iter()
+                        .map(|(_, n)| n)
+                        .sum();
                     ui.separator();
                     let label = format!("{}: {bad}", s.spell_panel);
-                    if ui.selectable_label(false,
-                        RichText::new(label).color(if bad > 0 { rgb(220, 50, 50) } else { pal.muted }))
-                        .clicked() {
+                    if ui
+                        .selectable_label(
+                            false,
+                            RichText::new(label).color(if bad > 0 {
+                                rgb(220, 50, 50)
+                            } else {
+                                pal.muted
+                            }),
+                        )
+                        .clicked()
+                    {
                         self.show_spell_panel = true;
                     }
                 }
@@ -1113,103 +2226,324 @@ impl eframe::App for App {
         // 磁盘变更提示
         if self.tabs[self.active].changed_on_disk {
             let name = self.tabs[self.active].title(s.untitled);
-            egui::Window::new(&name).collapsible(false).resizable(false).show(ctx, |ui| {
-                ui.label(format!("“{name}” {}", s.changed_on_disk));
-                ui.horizontal(|ui| {
-                    if ui.button(s.reload).clicked() {
-                        let tab = &mut self.tabs[self.active];
-                        if let Some(p) = tab.path.clone() {
-                            if let Ok(src) = std::fs::read_to_string(&p) {
-                                tab.doc = reader_core::parse(&src);
-                                tab.source = src;
-                                tab.dirty = false;
-                                tab.disk_mtime = std::fs::metadata(&p).ok().and_then(|m| m.modified().ok());
+            egui::Window::new(&name)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(format!("“{name}” {}", s.changed_on_disk));
+                    ui.horizontal(|ui| {
+                        if ui.button(s.reload).clicked() {
+                            let tab = &mut self.tabs[self.active];
+                            if let Some(p) = tab.path.clone() {
+                                // BUG13：与打开文件同一 decode_bytes 入口，GBK/UTF-16 也能重载；
+                                // disk_hash 记原始字节哈希，与保存前冲突检查同口径
+                                let reloaded = std::fs::metadata(&p)
+                                    .ok()
+                                    .filter(|m| {
+                                        reader_core::check_input_size(m.len() as usize).is_ok()
+                                    })
+                                    .and_then(|_| std::fs::read(&p).ok());
+                                if let Some(bytes) = reloaded {
+                                    let src = reader_core::decode_bytes(&bytes);
+                                    tab.doc = reader_core::parse(&src);
+                                    tab.disk_hash = Some(content_hash(&bytes));
+                                    tab.source = src;
+                                    tab.dirty = false;
+                                    tab.disk_mtime =
+                                        std::fs::metadata(&p).ok().and_then(|m| m.modified().ok());
+                                    tab.changed_on_disk = false;
+                                }
+                                // 读不到（已被删）则保留提示，用户可选保留我的后手动保存重建
                             }
                         }
-                        tab.changed_on_disk = false;
+                        if ui.button(s.keep_mine).clicked() {
+                            // 确认当前磁盘版本为已知，之后保存才是知情覆盖（BUG03）
+                            acknowledge_disk(&mut self.tabs[self.active]);
+                        }
+                    });
+                });
+        }
+
+        // 关闭 dirty 标签确认：保存 / 不保存 / 取消（BUG05）
+        if let Some(idx) = self.pending_close {
+            if idx >= self.tabs.len() {
+                self.pending_close = None;
+            } else {
+                let zh = self.lang == Lang::Zh;
+                let name = self.tabs[idx].title(s.untitled);
+                #[derive(PartialEq)]
+                enum Act {
+                    None,
+                    Save,
+                    Discard,
+                    Cancel,
+                }
+                let mut act = Act::None;
+                egui::Window::new(if zh {
+                    "未保存的更改"
+                } else {
+                    "Unsaved changes"
+                })
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label(if zh {
+                        format!("“{name}”有未保存的更改，关闭前保存吗？")
+                    } else {
+                        format!("“{name}” has unsaved changes. Save before closing?")
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button(s.save).clicked() {
+                            act = Act::Save;
+                        }
+                        if ui
+                            .button(if zh { "不保存" } else { "Don't Save" })
+                            .clicked()
+                        {
+                            act = Act::Discard;
+                        }
+                        if ui.button(s.cancel).clicked() {
+                            act = Act::Cancel;
+                        }
+                    });
+                });
+                match act {
+                    Act::Save => {
+                        self.pending_close = None;
+                        if self.save_tab(idx, false) {
+                            self.close_tab_now(idx);
+                        } else {
+                            // 保存取消/冲突：不关闭，切到该标签处理
+                            self.active = idx;
+                        }
                     }
-                    if ui.button(s.keep_mine).clicked() {
-                        self.tabs[self.active].changed_on_disk = false;
+                    Act::Discard => {
+                        self.pending_close = None;
+                        self.close_tab_now(idx);
+                    }
+                    Act::Cancel => self.pending_close = None,
+                    Act::None => {}
+                }
+            }
+        }
+
+        // 退出保护确认：保存全部 / 不保存退出 / 取消（BUG05）
+        if self.pending_quit {
+            let zh = self.lang == Lang::Zh;
+            let dirty_names: Vec<String> = self
+                .tabs
+                .iter()
+                .filter(|t| t.dirty)
+                .map(|t| t.title(s.untitled))
+                .collect();
+            #[derive(PartialEq)]
+            enum QAct {
+                None,
+                SaveAll,
+                Discard,
+                Cancel,
+            }
+            let mut act = QAct::None;
+            egui::Window::new(if zh {
+                "未保存的更改"
+            } else {
+                "Unsaved changes"
+            })
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(if zh {
+                    format!("以下文件有未保存的更改：{}", dirty_names.join("、"))
+                } else {
+                    format!("Unsaved changes in: {}", dirty_names.join(", "))
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(if zh {
+                            "保存全部并退出"
+                        } else {
+                            "Save All & Quit"
+                        })
+                        .clicked()
+                    {
+                        act = QAct::SaveAll;
+                    }
+                    if ui
+                        .button(if zh {
+                            "不保存退出"
+                        } else {
+                            "Quit Without Saving"
+                        })
+                        .clicked()
+                    {
+                        act = QAct::Discard;
+                    }
+                    if ui.button(s.cancel).clicked() {
+                        act = QAct::Cancel;
                     }
                 });
             });
+            match act {
+                QAct::SaveAll => {
+                    self.pending_quit = false;
+                    if self.save_all_dirty() {
+                        self.quit_confirmed = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    // 失败已切到问题标签，冲突/另存对话框接管
+                }
+                QAct::Discard => {
+                    self.pending_quit = false;
+                    self.quit_confirmed = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                QAct::Cancel => self.pending_quit = false,
+                QAct::None => {}
+            }
         }
 
         // 设置窗（偏好设置；所有变更经 persist_prefs 防抖落盘）
         if self.show_settings {
             let mut open = true;
-            egui::Window::new(s.preferences).open(&mut open)
-                .default_width(420.0).show(ctx, |ui| {
-                ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(s.language);
-                    if ui.selectable_label(self.lang == Lang::Zh, "简体中文").clicked() { self.lang = Lang::Zh; }
-                    if ui.selectable_label(self.lang == Lang::En, "English").clicked() { self.lang = Lang::En; }
-                });
-                ui.add(egui::Slider::new(&mut self.font_size, 11.0..=28.0).text(s.font_size));
-                ui.add(egui::Slider::new(&mut self.line_height, 1.1..=2.2).text(s.line_height));
-                ui.add(egui::Slider::new(&mut self.max_width, 520.0..=1400.0).text(s.max_width));
-                ui.checkbox(&mut self.auto_save, s.auto_save);
-                ui.checkbox(&mut self.show_line_numbers, s.show_line_numbers);
-                ui.separator();
-                // 主题：当前 + 跟随系统时的浅/深两套（原版 followSystemTheme 等）
-                let theme_combo = |ui: &mut egui::Ui, id: &str, label: &str,
-                                   idx: &mut usize, dark: Option<bool>| {
-                    ui.horizontal(|ui| {
-                        ui.label(label);
-                        egui::ComboBox::from_id_salt(id)
-                            .selected_text(THEMES[*idx].name)
-                            .show_ui(ui, |ui| {
-                                ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                                    for (i, t) in THEMES.iter().enumerate()
-                                        .filter(|(_, t)| dark.map(|d| t.dark == d).unwrap_or(true)) {
-                                        ui.selectable_value(idx, i,
-                                            format!("{} ({})", t.name,
-                                                if t.dark { s.dark } else { s.light }));
-                                    }
+            egui::Window::new(s.preferences)
+                .open(&mut open)
+                .default_width(420.0)
+                .show(ctx, |ui| {
+                    ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(s.language);
+                            if ui
+                                .selectable_label(self.lang == Lang::Zh, "简体中文")
+                                .clicked()
+                            {
+                                self.lang = Lang::Zh;
+                            }
+                            if ui
+                                .selectable_label(self.lang == Lang::En, "English")
+                                .clicked()
+                            {
+                                self.lang = Lang::En;
+                            }
+                        });
+                        ui.add(
+                            egui::Slider::new(&mut self.font_size, 11.0..=28.0).text(s.font_size),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.line_height, 1.1..=2.2).text(s.line_height),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.max_width, 520.0..=1400.0)
+                                .text(s.max_width),
+                        );
+                        ui.checkbox(&mut self.auto_save, s.auto_save);
+                        ui.checkbox(&mut self.show_line_numbers, s.show_line_numbers);
+                        ui.separator();
+                        // 主题：当前 + 跟随系统时的浅/深两套（原版 followSystemTheme 等）
+                        let theme_combo =
+                            |ui: &mut egui::Ui,
+                             id: &str,
+                             label: &str,
+                             idx: &mut usize,
+                             dark: Option<bool>| {
+                                ui.horizontal(|ui| {
+                                    ui.label(label);
+                                    egui::ComboBox::from_id_salt(id)
+                                        .selected_text(THEMES[*idx].name)
+                                        .show_ui(ui, |ui| {
+                                            ScrollArea::vertical().max_height(360.0).show(
+                                                ui,
+                                                |ui| {
+                                                    for (i, t) in THEMES.iter().enumerate().filter(
+                                                        |(_, t)| {
+                                                            dark.map(|d| t.dark == d)
+                                                                .unwrap_or(true)
+                                                        },
+                                                    ) {
+                                                        ui.selectable_value(
+                                                            idx,
+                                                            i,
+                                                            format!(
+                                                                "{} ({})",
+                                                                t.name,
+                                                                if t.dark {
+                                                                    s.dark
+                                                                } else {
+                                                                    s.light
+                                                                }
+                                                            ),
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        });
                                 });
-                            });
-                    });
-                };
-                theme_combo(ui, "theme", s.theme, &mut self.theme_idx, None);
-                ui.checkbox(&mut self.follow_system_theme, s.follow_system);
-                if self.follow_system_theme {
-                    theme_combo(ui, "light-theme", s.light_theme,
-                        &mut self.light_theme_idx, Some(false));
-                    theme_combo(ui, "dark-theme", s.dark_theme,
-                        &mut self.dark_theme_idx, Some(true));
-                }
-                ui.separator();
-                // 拼写检查（原版 spellcheckerEnabled/NoUnderline/Language）
-                ui.checkbox(&mut self.spell_enabled, s.spellcheck);
-                if self.spell_enabled {
-                    ui.checkbox(&mut self.spell_no_underline, s.spell_no_underline);
-                    ui.horizontal(|ui| {
-                        ui.label(format!("{}: {}", s.custom_dict,
-                            self.spell.custom_words().len()));
-                        if ui.button(s.spell_panel).clicked() { self.show_spell_panel = true; }
-                    });
-                }
-                ui.separator();
-                // Pandoc（原版 showPandocConvert + 路径检测）
-                ui.checkbox(&mut self.show_pandoc, s.show_pandoc);
-                ui.label(s.pandoc_path);
-                if ui.text_edit_singleline(&mut self.pandoc_path).changed() {
-                    self.pandoc_detected = None;
-                }
-                ui.horizontal(|ui| {
-                    match self.pandoc_info() {
-                        Some((exe, version)) => {
-                            ui.label(RichText::new(format!("{version} · {}", exe.display()))
-                                .small().color(pal.muted));
+                            };
+                        theme_combo(ui, "theme", s.theme, &mut self.theme_idx, None);
+                        ui.checkbox(&mut self.follow_system_theme, s.follow_system);
+                        if self.follow_system_theme {
+                            theme_combo(
+                                ui,
+                                "light-theme",
+                                s.light_theme,
+                                &mut self.light_theme_idx,
+                                Some(false),
+                            );
+                            theme_combo(
+                                ui,
+                                "dark-theme",
+                                s.dark_theme,
+                                &mut self.dark_theme_idx,
+                                Some(true),
+                            );
                         }
-                        None => { ui.label(RichText::new(s.pandoc_not_found)
-                            .small().color(rgb(220, 50, 50))); }
-                    }
-                    if ui.button(s.pandoc_recheck).clicked() { self.pandoc_detected = None; }
+                        ui.separator();
+                        // 拼写检查（原版 spellcheckerEnabled/NoUnderline/Language）
+                        ui.checkbox(&mut self.spell_enabled, s.spellcheck);
+                        if self.spell_enabled {
+                            ui.checkbox(&mut self.spell_no_underline, s.spell_no_underline);
+                            ui.horizontal(|ui| {
+                                ui.label(format!(
+                                    "{}: {}",
+                                    s.custom_dict,
+                                    self.spell.custom_words().len()
+                                ));
+                                if ui.button(s.spell_panel).clicked() {
+                                    self.show_spell_panel = true;
+                                }
+                            });
+                        }
+                        ui.separator();
+                        // Pandoc（原版 showPandocConvert + 路径检测）
+                        ui.checkbox(&mut self.show_pandoc, s.show_pandoc);
+                        ui.label(s.pandoc_path);
+                        if ui.text_edit_singleline(&mut self.pandoc_path).changed() {
+                            self.pandoc_detected = None;
+                        }
+                        ui.horizontal(|ui| {
+                            match self.pandoc_info() {
+                                Some((exe, version)) => {
+                                    ui.label(
+                                        RichText::new(format!("{version} · {}", exe.display()))
+                                            .small()
+                                            .color(pal.muted),
+                                    );
+                                }
+                                None => {
+                                    ui.label(
+                                        RichText::new(s.pandoc_not_found)
+                                            .small()
+                                            .color(rgb(220, 50, 50)),
+                                    );
+                                }
+                            }
+                            if ui.button(s.pandoc_recheck).clicked() {
+                                self.pandoc_detected = None;
+                            }
+                        });
+                    });
                 });
-                });
-            });
             self.show_settings = open;
         }
 
@@ -1218,37 +2552,46 @@ impl eframe::App for App {
             let mut open = true;
             let hash = source_hash(&self.tabs[self.active].source);
             if self.spell_cache.as_ref().map(|(h, _)| *h) != Some(hash) {
-                let found = self.spell.check_text(&self.tabs[self.active].source.clone());
+                let found = self
+                    .spell
+                    .check_text(&self.tabs[self.active].source.clone());
                 self.spell_cache = Some((hash, found));
             }
             let misspellings = self.spell_cache.as_ref().unwrap().1.clone();
             let mut fix: Option<(String, String)> = None;
             let mut learn: Option<String> = None;
-            egui::Window::new(s.spell_panel).open(&mut open)
-                .default_width(460.0).show(ctx, |ui| {
-                if misspellings.is_empty() {
-                    ui.label(s.no_misspellings);
-                }
-                ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                    for (word, count) in &misspellings {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(format!("{word} ×{count}"))
-                                .color(rgb(220, 50, 50)));
-                            for sug in self.spell.suggestions(word) {
-                                if ui.small_button(&sug).clicked() {
-                                    fix = Some((word.clone(), sug));
-                                }
-                            }
-                            if ui.small_button(s.add_to_dict).clicked() {
-                                learn = Some(word.clone());
-                            }
-                        });
+            egui::Window::new(s.spell_panel)
+                .open(&mut open)
+                .default_width(460.0)
+                .show(ctx, |ui| {
+                    if misspellings.is_empty() {
+                        ui.label(s.no_misspellings);
                     }
+                    ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+                        for (word, count) in &misspellings {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{word} ×{count}"))
+                                        .color(rgb(220, 50, 50)),
+                                );
+                                for sug in self.spell.suggestions(word) {
+                                    if ui.small_button(&sug).clicked() {
+                                        fix = Some((word.clone(), sug));
+                                    }
+                                }
+                                if ui.small_button(s.add_to_dict).clicked() {
+                                    learn = Some(word.clone());
+                                }
+                            });
+                        }
+                    });
                 });
-            });
             if let Some((word, sug)) = fix {
                 let opts = search::SearchOptions {
-                    regex: false, case_sensitive: false, whole_word: true };
+                    regex: false,
+                    case_sensitive: false,
+                    whole_word: true,
+                };
                 let tab = &mut self.tabs[self.active];
                 if let Ok((src, _)) = search::replace_all(&tab.source, &word, &sug, opts) {
                     tab.set_source(src, true);
@@ -1267,101 +2610,162 @@ impl eframe::App for App {
         if self.command_open {
             let mut open = true;
             let mut chosen: Option<PathBuf> = None;
-            egui::Window::new("⌘").open(&mut open).anchor(egui::Align2::CENTER_TOP, [0.0, 60.0])
-                .default_width(520.0).show(ctx, |ui| {
+            egui::Window::new("⌘")
+                .open(&mut open)
+                .anchor(egui::Align2::CENTER_TOP, [0.0, 60.0])
+                .default_width(520.0)
+                .show(ctx, |ui| {
                     ui.text_edit_singleline(&mut self.command_text);
                     ui.label(RichText::new(s.command_ph).small().color(pal.muted));
                     let q = self.command_text.to_lowercase();
                     let mut files = vec![];
-                    if let Some(f) = &self.folder { collect_md_files(f, &mut files, 0); }
+                    if let Some(f) = &self.folder {
+                        collect_md_files(f, &mut files, 0);
+                    }
                     files.extend(self.recent.clone());
                     ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                        for f in files.iter().filter(|f| q.is_empty()
-                            || f.to_string_lossy().to_lowercase().contains(&q)).take(30) {
+                        for f in files
+                            .iter()
+                            .filter(|f| {
+                                q.is_empty() || f.to_string_lossy().to_lowercase().contains(&q)
+                            })
+                            .take(30)
+                        {
                             if ui.selectable_label(false, f.to_string_lossy()).clicked() {
                                 chosen = Some(f.clone());
                             }
                         }
                     });
                 });
-            if let Some(f) = chosen { self.open_file(f); open = false; }
+            if let Some(f) = chosen {
+                self.open_file(f);
+                open = false;
+            }
             self.command_open = open;
         }
 
         // 侧栏
         if self.show_sidebar && !self.focus_mode {
-            egui::SidePanel::left("sidebar").default_width(260.0).show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.selectable_label(self.side_tab == SideTab::Files, format!("▣ {}", s.files)).clicked() {
-                        self.side_tab = SideTab::Files;
-                    }
-                    if ui.selectable_label(self.side_tab == SideTab::Search, format!("⌕ {}", s.search)).clicked() {
-                        self.side_tab = SideTab::Search;
-                    }
-                    if ui.selectable_label(self.side_tab == SideTab::Toc, format!("☰ {}", s.toc)).clicked() {
-                        self.side_tab = SideTab::Toc;
-                    }
-                    if ui.small_button("⚙").on_hover_text(s.settings).clicked() { self.show_settings = true; }
-                });
-                ui.separator();
-                match self.side_tab {
-                    SideTab::Files => {
-                        ui.label(RichText::new(s.opened_files).strong());
-                        for i in 0..self.tabs.len() {
-                            let t = self.tabs[i].title(s.untitled);
-                            if ui.selectable_label(self.active == i, t).clicked() { self.active = i; }
+            egui::SidePanel::left("sidebar")
+                .default_width(260.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .selectable_label(
+                                self.side_tab == SideTab::Files,
+                                format!("▣ {}", s.files),
+                            )
+                            .clicked()
+                        {
+                            self.side_tab = SideTab::Files;
                         }
-                        ui.separator();
-                        if let Some(folder) = self.folder.clone() {
-                            ui.label(RichText::new(folder.file_name()
-                                .map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).strong());
+                        if ui
+                            .selectable_label(
+                                self.side_tab == SideTab::Search,
+                                format!("⌕ {}", s.search),
+                            )
+                            .clicked()
+                        {
+                            self.side_tab = SideTab::Search;
+                        }
+                        if ui
+                            .selectable_label(self.side_tab == SideTab::Toc, format!("☰ {}", s.toc))
+                            .clicked()
+                        {
+                            self.side_tab = SideTab::Toc;
+                        }
+                        if ui.small_button("⚙").on_hover_text(s.settings).clicked() {
+                            self.show_settings = true;
+                        }
+                    });
+                    ui.separator();
+                    match self.side_tab {
+                        SideTab::Files => {
+                            ui.label(RichText::new(s.opened_files).strong());
+                            for i in 0..self.tabs.len() {
+                                let t = self.tabs[i].title(s.untitled);
+                                if ui.selectable_label(self.active == i, t).clicked() {
+                                    self.active = i;
+                                }
+                            }
+                            ui.separator();
+                            if let Some(folder) = self.folder.clone() {
+                                ui.label(
+                                    RichText::new(
+                                        folder
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_default(),
+                                    )
+                                    .strong(),
+                                );
+                                ScrollArea::vertical().show(ui, |ui| {
+                                    let mut ancestors: Vec<PathBuf> =
+                                        std::fs::canonicalize(&folder).into_iter().collect();
+                                    self.file_tree(ui, &folder, 0, &mut ancestors);
+                                });
+                            } else {
+                                ui.label(s.no_folder);
+                                if ui.button(s.open_folder).clicked() {
+                                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                                        self.open_folder(p);
+                                    }
+                                }
+                            }
+                        }
+                        SideTab::Search => {
+                            ui.label(s.find_in_folder);
+                            let resp = ui.text_edit_singleline(&mut self.folder_query);
+                            ui.checkbox(&mut self.case_sensitive, s.case_sensitive);
+                            if resp.changed() || ui.button(s.search).clicked() {
+                                self.folder_search();
+                            }
+                            ui.separator();
+                            if self.folder.is_none() {
+                                ui.label(s.no_folder);
+                            } else if self.folder_results.is_empty() {
+                                ui.label(s.no_results);
+                            }
+                            let results = self.folder_results.clone();
                             ScrollArea::vertical().show(ui, |ui| {
-                                self.file_tree(ui, &folder, 0);
+                                for (path, line, text) in &results {
+                                    let label = format!(
+                                        "{}:{}\n{}",
+                                        path.file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_default(),
+                                        line,
+                                        text
+                                    );
+                                    if ui.selectable_label(false, label).clicked() {
+                                        self.open_file(path.clone());
+                                    }
+                                }
                             });
-                        } else {
-                            ui.label(s.no_folder);
-                            if ui.button(s.open_folder).clicked() {
-                                if let Some(p) = rfd::FileDialog::new().pick_folder() { self.open_folder(p); }
+                        }
+                        SideTab::Toc => {
+                            let toc = self.tabs[self.active].doc.toc();
+                            if toc.is_empty() {
+                                ui.label(s.no_heading);
                             }
+                            ScrollArea::vertical().show(ui, |ui| {
+                                for entry in &toc {
+                                    let indent = (entry.level.saturating_sub(1)) as f32 * 14.0;
+                                    let resp = ui
+                                        .horizontal(|ui| {
+                                            ui.add_space(indent);
+                                            ui.selectable_label(false, &entry.title)
+                                        })
+                                        .inner;
+                                    if resp.clicked() {
+                                        self.tabs[self.active].scroll_to_block =
+                                            Some(entry.block_index);
+                                    }
+                                }
+                            });
                         }
                     }
-                    SideTab::Search => {
-                        ui.label(s.find_in_folder);
-                        let resp = ui.text_edit_singleline(&mut self.folder_query);
-                        ui.checkbox(&mut self.case_sensitive, s.case_sensitive);
-                        if resp.changed() || ui.button(s.search).clicked() { self.folder_search(); }
-                        ui.separator();
-                        if self.folder.is_none() { ui.label(s.no_folder); }
-                        else if self.folder_results.is_empty() { ui.label(s.no_results); }
-                        let results = self.folder_results.clone();
-                        ScrollArea::vertical().show(ui, |ui| {
-                            for (path, line, text) in &results {
-                                let label = format!("{}:{}\n{}", path.file_name()
-                                    .map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), line, text);
-                                if ui.selectable_label(false, label).clicked() {
-                                    self.open_file(path.clone());
-                                }
-                            }
-                        });
-                    }
-                    SideTab::Toc => {
-                        let toc = self.tabs[self.active].doc.toc();
-                        if toc.is_empty() { ui.label(s.no_heading); }
-                        ScrollArea::vertical().show(ui, |ui| {
-                            for entry in &toc {
-                                let indent = (entry.level.saturating_sub(1)) as f32 * 14.0;
-                                let resp = ui.horizontal(|ui| {
-                                    ui.add_space(indent);
-                                    ui.selectable_label(false, &entry.title)
-                                }).inner;
-                                if resp.clicked() {
-                                    self.tabs[self.active].scroll_to_block = Some(entry.block_index);
-                                }
-                            }
-                        });
-                    }
-                }
-            });
+                });
         }
 
         // 查找替换条（普通/正则，区分大小写，全词；正则替换支持 $1 捕获组）
@@ -1376,18 +2780,26 @@ impl eframe::App for App {
                     ui.checkbox(&mut self.search_whole_word, s.whole_word);
                     ui.checkbox(&mut self.search_regex, s.regex);
                     let opts = self.search_options();
-                    match search::count(&self.tabs[self.active].source,
-                                        &self.find_text, opts) {
-                        Ok(count) => { ui.label(format!("{count}")); }
+                    match search::count(&self.tabs[self.active].source, &self.find_text, opts) {
+                        Ok(count) => {
+                            ui.label(format!("{count}"));
+                        }
                         Err(e) => {
-                            ui.label(RichText::new(format!("⚠ {}", e.lines().next().unwrap_or("")))
-                                .small().color(rgb(220, 50, 50)));
+                            ui.label(
+                                RichText::new(format!("⚠ {}", e.lines().next().unwrap_or("")))
+                                    .small()
+                                    .color(rgb(220, 50, 50)),
+                            );
                         }
                     }
                     if ui.button(s.replace_one).clicked() && !self.find_text.is_empty() {
                         let tab = &mut self.tabs[self.active];
-                        match search::replace_first(&tab.source, &self.find_text,
-                                                    &self.replace_text, opts) {
+                        match search::replace_first(
+                            &tab.source,
+                            &self.find_text,
+                            &self.replace_text,
+                            opts,
+                        ) {
                             Ok((src, n)) if n > 0 => tab.set_source(src, true),
                             Ok(_) => {}
                             Err(e) => self.status = e.lines().next().unwrap_or("").to_string(),
@@ -1395,8 +2807,12 @@ impl eframe::App for App {
                     }
                     if ui.button(s.replace_all).clicked() && !self.find_text.is_empty() {
                         let tab = &mut self.tabs[self.active];
-                        match search::replace_all(&tab.source, &self.find_text,
-                                                  &self.replace_text, opts) {
+                        match search::replace_all(
+                            &tab.source,
+                            &self.find_text,
+                            &self.replace_text,
+                            opts,
+                        ) {
                             Ok((src, n)) if n > 0 => {
                                 tab.set_source(src, true);
                                 self.status = format!("{n}");
@@ -1408,14 +2824,18 @@ impl eframe::App for App {
                     if self.search_regex {
                         ui.label(RichText::new("$1").small().color(pal.muted));
                     }
-                    if ui.button("✕").clicked() { self.show_find = false; }
+                    if ui.button("✕").clicked() {
+                        self.show_find = false;
+                    }
                 });
             });
         }
 
         // 主区
         egui::CentralPanel::default().show(ctx, |ui| {
-            let base_dir = self.tabs[self.active].path.as_ref()
+            let base_dir = self.tabs[self.active]
+                .path
+                .as_ref()
                 .and_then(|p| p.parent().map(|d| d.to_path_buf()));
             if self.mode == Mode::Source {
                 // 源码模式（原版 CodeMirror 对应物）：等宽编辑 + 行号
@@ -1424,12 +2844,22 @@ impl eframe::App for App {
                     ui.horizontal_top(|ui| {
                         if self.show_line_numbers {
                             let nums: String = (1..=src.lines().count().max(1))
-                                .map(|n| n.to_string()).collect::<Vec<_>>().join("\n");
-                            ui.label(RichText::new(nums).monospace().size(self.font_size * 0.9).color(pal.muted));
+                                .map(|n| n.to_string())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            ui.label(
+                                RichText::new(nums)
+                                    .monospace()
+                                    .size(self.font_size * 0.9)
+                                    .color(pal.muted),
+                            );
                         }
-                        let resp = ui.add(egui::TextEdit::multiline(&mut src)
-                            .font(FontId::new(self.font_size * 0.95, FontFamily::Monospace))
-                            .desired_width(f32::INFINITY).desired_rows(40));
+                        let resp = ui.add(
+                            egui::TextEdit::multiline(&mut src)
+                                .font(FontId::new(self.font_size * 0.95, FontFamily::Monospace))
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(40),
+                        );
                         if resp.changed() {
                             self.tabs[self.active].set_source(src, false);
                         }
@@ -1446,7 +2876,9 @@ impl eframe::App for App {
                 let avail = ui.available_width();
                 let content_w = avail.min(self.max_width);
                 let pad = ((avail - content_w) / 2.0).max(0.0);
-                if self.typewriter { ui.add_space(ui.available_height() * 0.35); }
+                if self.typewriter {
+                    ui.add_space(ui.available_height() * 0.35);
+                }
                 ui.horizontal(|ui| {
                     ui.add_space(pad);
                     ui.vertical(|ui| {
@@ -1457,22 +2889,39 @@ impl eframe::App for App {
                             }
                             if editing == Some(i) {
                                 ui.label(RichText::new(s.editing_block).small().color(pal.accent));
-                                ui.add(egui::TextEdit::multiline(&mut self.block_edit_text)
-                                    .font(FontId::new(self.font_size * 0.95, FontFamily::Monospace))
-                                    .desired_width(f32::INFINITY));
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut self.block_edit_text)
+                                        .font(FontId::new(
+                                            self.font_size * 0.95,
+                                            FontFamily::Monospace,
+                                        ))
+                                        .desired_width(f32::INFINITY),
+                                );
                                 ui.horizontal(|ui| {
-                                    if ui.button(s.apply).clicked() { self.apply_block_edit(); }
-                                    if ui.button(s.cancel).clicked() { self.editing_block = None; }
+                                    if ui.button(s.apply).clicked() {
+                                        self.apply_block_edit();
+                                    }
+                                    if ui.button(s.cancel).clicked() {
+                                        self.editing_block = None;
+                                    }
                                 });
                             } else {
                                 let dim = self.focus_mode && editing.is_some();
-                                if dim { ui.set_opacity(0.35); }
+                                if dim {
+                                    ui.set_opacity(0.35);
+                                }
                                 let clicked = self.render_block(ui, block, base_dir.as_deref());
-                                if dim { ui.set_opacity(1.0); }
+                                if dim {
+                                    ui.set_opacity(1.0);
+                                }
                                 if clicked {
-                                    let single = Document { blocks: vec![block.clone()],
-                                        front_matter: None, footnotes: vec![] };
-                                    self.block_edit_text = single.to_markdown().trim_end().to_string();
+                                    let single = Document {
+                                        blocks: vec![block.clone()],
+                                        front_matter: None,
+                                        footnotes: vec![],
+                                    };
+                                    self.block_edit_text =
+                                        trim_trailing_newlines(&single.to_markdown()).to_string();
                                     self.editing_block = Some(i);
                                 }
                             }
@@ -1484,14 +2933,20 @@ impl eframe::App for App {
                             ui.separator();
                             for f in &footnotes {
                                 ui.horizontal_top(|ui| {
-                                    ui.label(RichText::new(format!("[{}]", f.id)).color(pal.accent));
+                                    ui.label(
+                                        RichText::new(format!("[{}]", f.id)).color(pal.accent),
+                                    );
                                     ui.vertical(|ui| {
-                                        for b in &f.children { self.render_block(ui, b, base_dir.as_deref()); }
+                                        for b in &f.children {
+                                            self.render_block(ui, b, base_dir.as_deref());
+                                        }
                                     });
                                 });
                             }
                         }
-                        if self.typewriter { ui.add_space(400.0); }
+                        if self.typewriter {
+                            ui.add_space(400.0);
+                        }
                     });
                 });
             });
@@ -1516,14 +2971,30 @@ fn install_cjk_font(ctx: &egui::Context) {
     for path in candidates {
         if let Ok(bytes) = std::fs::read(path) {
             let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert("cjk".into(),
-                egui::FontData::from_owned(bytes).into());
-            fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "cjk".into());
-            fonts.families.entry(FontFamily::Monospace).or_default().push("cjk".into());
+            fonts
+                .font_data
+                .insert("cjk".into(), egui::FontData::from_owned(bytes).into());
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .insert(0, "cjk".into());
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .push("cjk".into());
             ctx.set_fonts(fonts);
             return;
         }
     }
+}
+
+/// 无头入口读文件：与 GUI 打开同一大小上限 + decode_bytes（GBK 可读），
+/// 失败返回错误而非 expect panic。
+fn read_input_limited(path: &Path) -> Result<String, String> {
+    // BUG13：统一走 core 的 decode_bytes 读取入口（大小上限 + GBK/UTF-16 回退）
+    reader_core::read_text_file(path).map_err(|e| e.to_string())
 }
 
 fn main() -> eframe::Result {
@@ -1532,8 +3003,13 @@ fn main() -> eframe::Result {
         use std::io::Write;
         let mut out = std::io::stdout().lock();
         for t in THEMES {
-            let _ = writeln!(out, "{}\t{}\t{}", t.id, t.name,
-                if t.dark { "dark" } else { "light" });
+            let _ = writeln!(
+                out,
+                "{}\t{}\t{}",
+                t.id,
+                t.name,
+                if t.dark { "dark" } else { "light" }
+            );
         }
         let _ = writeln!(out, "total: {}", THEMES.len());
         return Ok(());
@@ -1541,9 +3017,15 @@ fn main() -> eframe::Result {
     if args.first().map(|a| a.as_str()) == Some("--check-pandoc") {
         let pref = prefs::Preferences::load();
         match pandoc::detect(&pref.pandoc_path) {
-            Some(exe) => println!("{} ({})",
-                pandoc::version(&exe).unwrap_or_default(), exe.display()),
-            None => { println!("pandoc not found"); std::process::exit(1); }
+            Some(exe) => println!(
+                "{} ({})",
+                pandoc::version(&exe).unwrap_or_default(),
+                exe.display()
+            ),
+            None => {
+                println!("pandoc not found");
+                std::process::exit(1);
+            }
         }
         return Ok(());
     }
@@ -1551,12 +3033,20 @@ fn main() -> eframe::Result {
     if args.len() >= 3 && args[0] == "--pandoc-export" {
         let input = PathBuf::from(&args[1]);
         let output = PathBuf::from(&args[2]);
-        let fmt_id = args.get(3).map(|s| s.as_str())
+        let fmt_id = args
+            .get(3)
+            .map(|s| s.as_str())
             .or_else(|| output.extension().and_then(|e| e.to_str()))
             .unwrap_or("docx");
         let Some(format) = pandoc::format_by_id(fmt_id) else {
-            eprintln!("未知格式 {fmt_id}，可选: {}",
-                pandoc::FORMATS.iter().map(|f| f.id).collect::<Vec<_>>().join(" "));
+            eprintln!(
+                "未知格式 {fmt_id}，可选: {}",
+                pandoc::FORMATS
+                    .iter()
+                    .map(|f| f.id)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
             std::process::exit(2);
         };
         let pref = prefs::Preferences::load();
@@ -1564,25 +3054,48 @@ fn main() -> eframe::Result {
             eprintln!("未检测到 Pandoc，请先安装（https://pandoc.org/installing.html）");
             std::process::exit(1);
         };
-        let src = std::fs::read_to_string(&input).expect("read input");
+        let src = match read_input_limited(&input) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("读取输入失败：{e}");
+                std::process::exit(1);
+            }
+        };
         let doc = reader_core::parse(&src);
         let title = doc.title();
-        match pandoc::export(&exe, &src, &output, format, &pandoc::ExportOptions {
-            resource_dir: input.parent(),
-            title: title.as_deref(),
-            language: Some("zh-CN"),
-        }) {
+        match pandoc::export(
+            &exe,
+            &src,
+            &output,
+            format,
+            &pandoc::ExportOptions {
+                resource_dir: input.parent(),
+                title: title.as_deref(),
+                language: Some("zh-CN"),
+            },
+        ) {
             Ok(w) => {
-                if !w.is_empty() { eprintln!("pandoc: {w}"); }
+                if !w.is_empty() {
+                    eprintln!("pandoc: {w}");
+                }
                 println!("{}", output.display());
             }
-            Err(e) => { eprintln!("pandoc 导出失败: {e}"); std::process::exit(1); }
+            Err(e) => {
+                eprintln!("pandoc 导出失败: {e}");
+                std::process::exit(1);
+            }
         }
         return Ok(());
     }
     // 无头导出 WebView 页面：--web-export <in.md> <out-dir>
     if args.len() >= 3 && args[0] == "--web-export" {
-        let src = std::fs::read_to_string(&args[1]).expect("read input");
+        let src = match read_input_limited(Path::new(&args[1])) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("读取输入失败：{e}");
+                std::process::exit(1);
+            }
+        };
         let doc = reader_core::parse(&src);
         let title = doc.title().unwrap_or_else(|| "untitled".into());
         let page = web::write_editor(&doc, &title, Path::new(&args[2])).expect("write web editor");
@@ -1603,7 +3116,9 @@ fn main() -> eframe::Result {
     }
     if paths.is_empty() {
         let sample = PathBuf::from("examples/sample.md");
-        if sample.exists() { paths.push(sample); }
+        if sample.exists() {
+            paths.push(sample);
+        }
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -1611,8 +3126,172 @@ fn main() -> eframe::Result {
             .with_title("MarkText Reader"),
         ..Default::default()
     };
-    eframe::run_native("MarkText Reader", options, Box::new(move |cc| {
-        install_cjk_font(&cc.egui_ctx);
-        Ok(Box::new(App::new(paths, screenshot)))
-    }))
+    eframe::run_native(
+        "MarkText Reader",
+        options,
+        Box::new(move |cc| {
+            install_cjk_font(&cc.egui_ctx);
+            Ok(Box::new(App::new(paths, screenshot)))
+        }),
+    )
+}
+
+#[cfg(test)]
+mod data_protection_tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "marktext-reader-test-{}-{tag}-{:x}",
+            std::process::id(),
+            content_hash(format!("{tag}{:?}", Instant::now()).as_bytes())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn disk_conflict_blocks_autosave_and_manual_until_acknowledged() {
+        // BUG03: 外部修改后自动/手动保存都不得静默覆盖
+        let dir = temp_dir("conflict");
+        let path = dir.join("a.md");
+        std::fs::write(&path, "原始\n").unwrap();
+        let mut tab = Tab::new(Some(path.clone()), "原始\n".into());
+        tab.set_source("我的修改\n".into(), false);
+        std::fs::write(&path, "外部修改\n").unwrap();
+        let state = disk_state(&path, tab.disk_hash, &tab.source);
+        assert_eq!(state, DiskState::Changed);
+        assert_eq!(
+            save_decision(state, true, false),
+            SaveDecision::RefuseConflict
+        );
+        assert_eq!(
+            save_decision(state, false, false),
+            SaveDecision::RefuseConflict
+        );
+        // changed_on_disk 标记本身也拦自动保存
+        assert_eq!(
+            save_decision(DiskState::Unchanged, true, true),
+            SaveDecision::SkipAutosave
+        );
+        // 用户选「保留我的」确认已知版本后才可覆盖；再被外部改仍拦
+        acknowledge_disk(&mut tab);
+        assert_eq!(
+            disk_state(&path, tab.disk_hash, &tab.source),
+            DiskState::Unchanged
+        );
+        std::fs::write(&path, "外部又改\n").unwrap();
+        assert_eq!(
+            disk_state(&path, tab.disk_hash, &tab.source),
+            DiskState::Changed
+        );
+        // 磁盘内容与当前一致 / 被删
+        std::fs::write(&path, "我的修改\n").unwrap();
+        assert_eq!(
+            disk_state(&path, tab.disk_hash, &tab.source),
+            DiskState::SameAsSource
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            disk_state(&path, tab.disk_hash, &tab.source),
+            DiskState::Deleted
+        );
+        assert_eq!(
+            save_decision(DiskState::Deleted, true, false),
+            SaveDecision::SkipAutosave
+        );
+        assert_eq!(
+            save_decision(DiskState::Deleted, false, false),
+            SaveDecision::Write
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_save_as_keeps_original_path() {
+        // BUG04: 写入失败（等价于取消前先清 path 的旧 bug）不得丢原路径
+        let dir = temp_dir("saveas");
+        let orig = dir.join("orig.md");
+        std::fs::write(&orig, "x\n").unwrap();
+        let mut tab = Tab::new(Some(orig.clone()), "x\n".into());
+        tab.set_source("y\n".into(), false);
+        let bad = dir.join("no-such-dir").join("new.md");
+        assert!(write_tab_source(&mut tab, bad).is_err());
+        assert_eq!(tab.path.as_deref(), Some(orig.as_path()));
+        assert!(tab.dirty);
+        // 写成功才换 path 并清 dirty/更新磁盘版本
+        let new = dir.join("new.md");
+        write_tab_source(&mut tab, new.clone()).unwrap();
+        assert_eq!(tab.path.as_deref(), Some(new.as_path()));
+        assert!(!tab.dirty);
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "y\n");
+        assert_eq!(
+            disk_state(&new, tab.disk_hash, &tab.source),
+            DiskState::Unchanged
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_and_quit_state_machine() {
+        // BUG05
+        assert_eq!(close_action(true), CloseAction::Confirm);
+        assert_eq!(close_action(false), CloseAction::CloseNow);
+        assert_eq!(quit_action(true, false), QuitAction::Confirm);
+        assert_eq!(quit_action(true, true), QuitAction::Allow);
+        assert_eq!(quit_action(false, false), QuitAction::Allow);
+        assert_eq!(active_after_close(2, 0, 2), 1);
+        assert_eq!(active_after_close(0, 0, 2), 0);
+        assert_eq!(active_after_close(2, 2, 2), 1);
+        assert_eq!(active_after_close(0, 0, 1), 0);
+    }
+
+    #[test]
+    fn block_edit_preserves_footnote_formatting() {
+        // BUG12: 脚注里的粗体/链接/代码曾被 block_plain 抹掉
+        let src =
+            "正文[^1]。\n\n第二段。\n\n[^1]: **粗体** 与 [链接](https://example.com) 和 `代码`\n";
+        let doc = reader_core::parse(src);
+        assert_eq!(doc.footnotes.len(), 1);
+        let rebuilt = rebuild_source(&doc, 1, "改过的第二段。");
+        assert!(rebuilt.contains("改过的第二段。"), "{rebuilt}");
+        assert!(rebuilt.contains("**粗体**"), "{rebuilt}");
+        assert!(rebuilt.contains("[链接](https://example.com)"), "{rebuilt}");
+        assert!(rebuilt.contains("`代码`"), "{rebuilt}");
+        // 重组后可再解析，脚注仍在
+        let doc2 = reader_core::parse(&rebuilt);
+        assert_eq!(doc2.footnotes.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_tree_and_collect_do_not_follow_symlink_cycles() {
+        // BUG14: a/loop -> .. 成环曾可无限递归/重复扫描
+        let dir = temp_dir("tree");
+        let sub = dir.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(dir.join("a.md"), "a").unwrap();
+        std::fs::write(sub.join("b.md"), "b").unwrap();
+        std::os::unix::fs::symlink(&dir, sub.join("loop")).unwrap();
+        std::os::unix::fs::symlink(&sub, dir.join("alias")).unwrap();
+        assert_eq!(tree_dir_action(&sub.join("loop"), 1, &[]), TreeDir::Symlink);
+        assert_eq!(tree_dir_action(&sub, MAX_TREE_DEPTH, &[]), TreeDir::TooDeep);
+        let canon = std::fs::canonicalize(&sub).unwrap();
+        assert_eq!(tree_dir_action(&sub, 1, &[canon]), TreeDir::Cycle);
+        let mut files = vec![];
+        collect_md_files(&dir, &mut files, 0);
+        files.sort();
+        assert_eq!(files.len(), 2, "{files:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bug18_block_edit_keeps_hard_break_spaces() {
+        // 编辑块以硬换行结尾（行尾两空格），重组时只去结尾换行、不削空格
+        let doc = reader_core::parse("第一段。\n\n第二段。\n");
+        let rebuilt = rebuild_source(&doc, 1, "改过的第二段  \n\n");
+        assert!(rebuilt.contains("改过的第二段  \n"), "{rebuilt:?}");
+        assert_eq!(trim_trailing_newlines("foo  \r\n\n"), "foo  ");
+        assert_eq!(trim_trailing_newlines("foo\n\n"), "foo");
+    }
 }

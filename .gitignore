@@ -2,3 +2,6 @@
 /reference/
 marktext-reader-linux
 *.apk
+*.apk.idsig
+/android/build/
+/android/debug.keystore

@@ -23,13 +23,19 @@ impl SpellChecker {
         let system = ["/usr/share/dict/words", "/usr/share/dict/american-english"]
             .iter()
             .find_map(|p| std::fs::read_to_string(p).ok())
-            .map(|s| s.lines().map(|w| w.trim().to_lowercase())
-                .filter(|w| !w.is_empty()).collect())
+            .map(|s| {
+                s.lines()
+                    .map(|w| w.trim().to_lowercase())
+                    .filter(|w| !w.is_empty())
+                    .collect()
+            })
             .unwrap_or_default();
         Self { custom, system }
     }
 
-    pub fn custom_words(&self) -> &HashSet<String> { &self.custom }
+    pub fn custom_words(&self) -> &HashSet<String> {
+        &self.custom
+    }
     pub fn add_custom(&mut self, word: &str) {
         self.custom.insert(word.to_lowercase());
     }
@@ -40,13 +46,33 @@ impl SpellChecker {
 
     /// 单词是否拼写正确（入参任意大小写）。
     pub fn is_correct(&self, word: &str) -> bool {
-        if !should_check(word) { return true; }
+        if !should_check(word) {
+            return true;
+        }
         let w = word.to_lowercase();
-        if self.known(&w) { return true; }
+        if self.known(&w) {
+            return true;
+        }
         // 所有格 / 缩略
         for suf in ["'s", "n't", "'re", "'ve", "'ll", "'d", "'m"] {
             if let Some(stem) = w.strip_suffix(suf) {
-                if self.known(stem) || matches!(stem, "don" | "can" | "won" | "isn" | "aren" | "didn" | "doesn" | "haven" | "hasn" | "couldn" | "wouldn" | "shouldn") {
+                if self.known(stem)
+                    || matches!(
+                        stem,
+                        "don"
+                            | "can"
+                            | "won"
+                            | "isn"
+                            | "aren"
+                            | "didn"
+                            | "doesn"
+                            | "haven"
+                            | "hasn"
+                            | "couldn"
+                            | "wouldn"
+                            | "shouldn"
+                    )
+                {
                     return true;
                 }
             }
@@ -54,7 +80,9 @@ impl SpellChecker {
         // 词形变化：复数/三单、过去式、进行时、副词、比较级
         let mut stems: Vec<String> = vec![];
         for suf in ["ies", "ied", "ier", "iest", "ily"] {
-            if let Some(s) = w.strip_suffix(suf) { stems.push(format!("{s}y")); }
+            if let Some(s) = w.strip_suffix(suf) {
+                stems.push(format!("{s}y"));
+            }
         }
         for suf in ["ing", "ed", "er", "est"] {
             if let Some(s) = w.strip_suffix(suf) {
@@ -68,10 +96,16 @@ impl SpellChecker {
             }
         }
         for suf in ["es", "s", "ly", "ness", "ment", "ments", "ity", "ies"] {
-            if let Some(s) = w.strip_suffix(suf) { stems.push(s.to_string()); }
+            if let Some(s) = w.strip_suffix(suf) {
+                stems.push(s.to_string());
+            }
         }
-        for pre in ["un", "re", "pre", "dis", "non", "over", "under", "out", "mis"] {
-            if let Some(s) = w.strip_prefix(pre) { stems.push(s.to_string()); }
+        for pre in [
+            "un", "re", "pre", "dis", "non", "over", "under", "out", "mis",
+        ] {
+            if let Some(s) = w.strip_prefix(pre) {
+                stems.push(s.to_string());
+            }
         }
         stems.iter().any(|s| s.len() >= 2 && self.known(s))
     }
@@ -87,7 +121,9 @@ impl SpellChecker {
                 in_fence = !in_fence;
                 continue;
             }
-            if in_fence { continue; }
+            if in_fence {
+                continue;
+            }
             for word in extract_words(&strip_code_and_links(line)) {
                 if !self.is_correct(&word) {
                     *counts.entry(word).or_insert(0) += 1;
@@ -103,7 +139,9 @@ impl SpellChecker {
     pub fn suggestions(&self, word: &str) -> Vec<String> {
         let w = word.to_lowercase();
         let max_d = if w.len() <= 4 { 1 } else { 2 };
-        let mut scored: Vec<(usize, String)> = builtin().iter().copied()
+        let mut scored: Vec<(usize, String)> = builtin()
+            .iter()
+            .copied()
             .chain(self.custom.iter().map(|s| s.as_str()))
             .filter(|c| c.len().abs_diff(w.len()) <= max_d)
             .filter_map(|c| {
@@ -132,11 +170,15 @@ pub fn extract_words(line: &str) -> Vec<String> {
         if c.is_ascii_alphabetic() || (c == '\'' && !cur.is_empty()) {
             cur.push(c);
         } else {
-            if cur.len() >= 3 { out.push(cur.trim_matches('\'').to_string()); }
+            if cur.len() >= 3 {
+                out.push(cur.trim_matches('\'').to_string());
+            }
             cur.clear();
         }
     }
-    if cur.len() >= 3 { out.push(cur.trim_matches('\'').to_string()); }
+    if cur.len() >= 3 {
+        out.push(cur.trim_matches('\'').to_string());
+    }
     out.into_iter().filter(|w| w.len() >= 3).collect()
 }
 
@@ -151,7 +193,11 @@ fn strip_code_and_links(line: &str) -> String {
             ']' if chars.peek() == Some(&'(') => {
                 out.push(c);
                 chars.next();
-                for c2 in chars.by_ref() { if c2 == ')' { break; } }
+                for c2 in chars.by_ref() {
+                    if c2 == ')' {
+                        break;
+                    }
+                }
             }
             _ if !in_code => out.push(c),
             _ => {}
@@ -160,7 +206,8 @@ fn strip_code_and_links(line: &str) -> String {
     // URL/邮箱整段剔除
     out.split_whitespace()
         .filter(|tok| !tok.contains("://") && !tok.contains('@') && !tok.starts_with("www."))
-        .collect::<Vec<_>>().join(" ")
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn edit_distance(a: &str, b: &str, cap: usize) -> usize {
@@ -180,7 +227,9 @@ fn edit_distance(a: &str, b: &str, cap: usize) -> usize {
             row_min = row_min.min(v);
             cur.push(v);
         }
-        if row_min > cap { return cap + 1; }
+        if row_min > cap {
+            return cap + 1;
+        }
         prev2 = prev;
         prev = cur;
     }
@@ -190,8 +239,12 @@ fn edit_distance(a: &str, b: &str, cap: usize) -> usize {
 /// 自定义词典读写（每行一词，小写）。
 pub fn load_custom_dictionary() -> HashSet<String> {
     std::fs::read_to_string(crate::prefs::config_dir().join("custom-dictionary.txt"))
-        .map(|s| s.lines().map(|w| w.trim().to_lowercase())
-            .filter(|w| !w.is_empty()).collect())
+        .map(|s| {
+            s.lines()
+                .map(|w| w.trim().to_lowercase())
+                .filter(|w| !w.is_empty())
+                .collect()
+        })
         .unwrap_or_default()
 }
 pub fn save_custom_dictionary(words: &HashSet<String>) {
@@ -199,53 +252,13 @@ pub fn save_custom_dictionary(words: &HashSet<String>) {
     let _ = std::fs::create_dir_all(&dir);
     let mut list: Vec<_> = words.iter().collect();
     list.sort();
-    let _ = std::fs::write(dir.join("custom-dictionary.txt"),
-        list.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n"));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn checker() -> SpellChecker { SpellChecker::new(HashSet::new()) }
-    #[test]
-    fn correct_and_misspelled() {
-        let c = checker();
-        assert!(c.is_correct("hello"));
-        assert!(c.is_correct("Hello"));
-        assert!(c.is_correct("markdown"));
-        assert!(!c.is_correct("helo"));
-        assert!(!c.is_correct("recieve"));
-        assert!(!c.is_correct("seperate"));
-    }
-    #[test]
-    fn morphology_and_contractions() {
-        let c = checker();
-        for w in ["running", "studies", "quickly", "bigger", "don't", "editor's", "themes"] {
-            assert!(c.is_correct(w), "{w}");
-        }
-    }
-    #[test]
-    fn skips_cjk_acronyms_and_code() {
-        let c = checker();
-        assert!(c.is_correct("拼豆"));
-        assert!(c.is_correct("HTML"));
-        let bad = c.check_text("# Title\n\nThis is a tset of teh editor.\n\n```\nlet helo = 1;\n```\n\nUse `recieve` inline and [link](https://exampel.com/helo).\n");
-        let words: Vec<_> = bad.iter().map(|(w, _)| w.as_str()).collect();
-        assert_eq!(words, vec!["teh", "tset"]); // 同次数按字母序
-    }
-    #[test]
-    fn suggestions_ranked() {
-        let c = checker();
-        assert!(c.suggestions("helo").contains(&"hello".to_string()));
-        assert!(c.suggestions("teh").contains(&"the".to_string()));
-    }
-    #[test]
-    fn custom_dictionary() {
-        let mut c = checker();
-        assert!(!c.is_correct("beadformer"));
-        c.add_custom("BeadFormer");
-        assert!(c.is_correct("beadformer"));
-    }
+    let _ = std::fs::write(
+        dir.join("custom-dictionary.txt"),
+        list.iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
 }
 
 const WORDS: &str = "
@@ -384,3 +397,52 @@ wrist write writing wrong yard yeah year yell yellow yes yesterday yet
 yield you young your yours yourself youth zone zoom
 inline online offline hello thanks welcome sorry please
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn checker() -> SpellChecker {
+        SpellChecker::new(HashSet::new())
+    }
+    #[test]
+    fn correct_and_misspelled() {
+        let c = checker();
+        assert!(c.is_correct("hello"));
+        assert!(c.is_correct("Hello"));
+        assert!(c.is_correct("markdown"));
+        assert!(!c.is_correct("helo"));
+        assert!(!c.is_correct("recieve"));
+        assert!(!c.is_correct("seperate"));
+    }
+    #[test]
+    fn morphology_and_contractions() {
+        let c = checker();
+        for w in [
+            "running", "studies", "quickly", "bigger", "don't", "editor's", "themes",
+        ] {
+            assert!(c.is_correct(w), "{w}");
+        }
+    }
+    #[test]
+    fn skips_cjk_acronyms_and_code() {
+        let c = checker();
+        assert!(c.is_correct("拼豆"));
+        assert!(c.is_correct("HTML"));
+        let bad = c.check_text("# Title\n\nThis is a tset of teh editor.\n\n```\nlet helo = 1;\n```\n\nUse `recieve` inline and [link](https://exampel.com/helo).\n");
+        let words: Vec<_> = bad.iter().map(|(w, _)| w.as_str()).collect();
+        assert_eq!(words, vec!["teh", "tset"]); // 同次数按字母序
+    }
+    #[test]
+    fn suggestions_ranked() {
+        let c = checker();
+        assert!(c.suggestions("helo").contains(&"hello".to_string()));
+        assert!(c.suggestions("teh").contains(&"the".to_string()));
+    }
+    #[test]
+    fn custom_dictionary() {
+        let mut c = checker();
+        assert!(!c.is_correct("beadformer"));
+        c.add_custom("BeadFormer");
+        assert!(c.is_correct("beadformer"));
+    }
+}

@@ -112,3 +112,12 @@ SAF 打开 .md、分享/打开 intent、状态行显示内核/字数/渲染耗�
 构建：`~/workspace/android-env/apps/marktext-reader/build.sh`（需 NDK r26d 在
 `android-env/sdk/ndk-26d` + rustup target aarch64-linux-android）。
 产物 `~/workspace/your_files/MarkText阅读器-安卓版.apk`，debug 签名直装。
+
+## 许可证
+
+本项目以 MIT License 发布，见仓库根目录 `LICENSE`（Copyright (c) 2026
+Drought Muse）。本项目是参考 MarkText（MIT License，Copyright (c)
+2017-present Luo Ran / 2018-present MarkText Contributors，
+https://github.com/marktext/marktext）的架构与行为独立重写的 Rust 实现，
+未复制其源码；随仓分发的第三方组件（KaTeX、Mermaid 等）保留各自的
+许可证文件。

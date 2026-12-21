@@ -27,7 +27,10 @@ const LICENSE_MERMAID: &[u8] = include_bytes!("../assets/LICENSE-mermaid.txt");
 
 macro_rules! font {
     ($name:literal) => {
-        ($name, include_bytes!(concat!("../assets/fonts/", $name)) as &[u8])
+        (
+            $name,
+            include_bytes!(concat!("../assets/fonts/", $name)) as &[u8],
+        )
     };
 }
 const FONTS: &[(&str, &[u8])] = &[
@@ -54,7 +57,9 @@ const FONTS: &[(&str, &[u8])] = &[
 ];
 
 fn esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 /// 生成 WebView 页面：KaTeX 真排版（含 mhchem）、Mermaid 全图种、
@@ -281,8 +286,8 @@ async function renderPlantuml(el, serverOverride){
     img.onload=function(){ stats.plantumlRendered++; };
     el.appendChild(img);
     el.appendChild(tools([
-      ['打开 SVG', function(){ window.open(svgUrl,'_blank'); }],
-      ['打开 PNG', function(){ window.open(pngUrl,'_blank'); }],
+      ['打开 SVG', function(){ window.open(svgUrl,'_blank','noopener,noreferrer'); }],
+      ['打开 PNG', function(){ window.open(pngUrl,'_blank','noopener,noreferrer'); }],
       ['导出 .puml', function(){ download('diagram.puml', code); }]
     ]));
   }catch(e){
@@ -343,29 +348,156 @@ Promise.all(mermaidJobs).then(function(){
 </script></body></html>"#;
 
 /// 把页面与本地资源写到目录，返回页面路径。资源相对引用，离线可用。
+/// 这是显式导出（--web-export 用户指定目录），允许覆盖已有导出。
 pub fn write_editor(doc: &Document, title: &str, dir: &Path) -> std::io::Result<PathBuf> {
+    write_editor_inner(doc, title, dir, false)
+}
+
+fn write_file(path: &Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    if private {
+        // 私有目录内仍用 create_new：预埋同名文件/符号链接时拒绝跟随写入
+        opts.create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+    } else {
+        opts.create(true).truncate(true);
+    }
+    opts.open(path)?.write_all(bytes)
+}
+
+fn write_editor_inner(
+    doc: &Document,
+    title: &str,
+    dir: &Path,
+    private: bool,
+) -> std::io::Result<PathBuf> {
     let assets = dir.join("assets");
     let fonts = assets.join("fonts");
-    std::fs::create_dir_all(&fonts)?;
-    std::fs::write(assets.join("katex.min.js"), KATEX_JS)?;
-    std::fs::write(assets.join("katex.min.css"), KATEX_CSS)?;
-    std::fs::write(assets.join("mhchem.min.js"), MHCHEM_JS)?;
-    std::fs::write(assets.join("mermaid.min.js"), MERMAID_JS)?;
-    std::fs::write(assets.join("plantuml-encoder.js"), PLANTUML_ENCODER_JS)?;
-    std::fs::write(assets.join("LICENSE-katex.txt"), LICENSE_KATEX)?;
-    std::fs::write(assets.join("LICENSE-mermaid.txt"), LICENSE_MERMAID)?;
+    if private {
+        create_private_dir(&assets)?;
+        create_private_dir(&fonts)?;
+    } else {
+        std::fs::create_dir_all(&fonts)?;
+    }
+    write_file(&assets.join("katex.min.js"), KATEX_JS, private)?;
+    write_file(&assets.join("katex.min.css"), KATEX_CSS, private)?;
+    write_file(&assets.join("mhchem.min.js"), MHCHEM_JS, private)?;
+    write_file(&assets.join("mermaid.min.js"), MERMAID_JS, private)?;
+    write_file(
+        &assets.join("plantuml-encoder.js"),
+        PLANTUML_ENCODER_JS,
+        private,
+    )?;
+    write_file(&assets.join("LICENSE-katex.txt"), LICENSE_KATEX, private)?;
+    write_file(
+        &assets.join("LICENSE-mermaid.txt"),
+        LICENSE_MERMAID,
+        private,
+    )?;
     for (name, bytes) in FONTS {
-        std::fs::write(fonts.join(name), bytes)?;
+        write_file(&fonts.join(name), bytes, private)?;
     }
     let page = dir.join("index.html");
-    std::fs::write(&page, editor_page(doc, title))?;
+    write_file(&page, editor_page(doc, title).as_bytes(), private)?;
     Ok(page)
 }
 
-/// 写到临时目录并用系统浏览器/WebView 宿主打开。
+/// 建一个仅本人可访问的目录（Unix 0700）。已存在（含符号链接）则报错，不跟随。
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+fn random_u128() -> u128 {
+    // 优先系统随机源；不可用时退化为时间+pid+进程随机种子哈希（目录名仍不可预测到可预埋）
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut buf = [0u8; 16];
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if f.read_exact(&mut buf).is_ok() {
+                return u128::from_le_bytes(buf);
+            }
+        }
+    }
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    
+    
+    ((RandomState::new().hash_one((nanos, std::process::id())) as u128) << 64) | (nanos as u64 as u128)
+}
+
+/// 在 base 下建独立随机私有目录：候选名已被占用（哪怕是符号链接）就换下一个，
+/// 绝不在固定可预测路径上写文档（防他人预埋 symlink 劫持写入/读走内容）。
+fn create_unique_private_dir_in(
+    mut candidates: impl Iterator<Item = PathBuf>,
+) -> std::io::Result<PathBuf> {
+    for cand in candidates.by_ref().take(64) {
+        match create_private_dir(&cand) {
+            Ok(()) => return Ok(cand),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "无法创建独立临时目录",
+    ))
+}
+
+fn create_unique_private_dir() -> std::io::Result<PathBuf> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    create_unique_private_dir_in(std::iter::repeat_with(move || {
+        base.join(format!("marktext-reader-web-{pid}-{:032x}", random_u128()))
+    }))
+}
+
+/// 上一次 open_editor 的私有目录：浏览器异步打开不能立即删，
+/// 下一次打开时清理上一份，避免文档长期留在临时目录。
+static LAST_EDITOR_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+fn cleanup_previous_editor_dir(new_dir: &Path) {
+    if let Ok(mut last) = LAST_EDITOR_DIR.lock() {
+        if let Some(old) = last.replace(new_dir.to_path_buf()) {
+            // 只删我们自己建的随机目录（名字前缀校验），不误删其他路径
+            let ours = old
+                .file_name()
+                .map(|n| n.to_string_lossy().starts_with("marktext-reader-web-"))
+                .unwrap_or(false);
+            if ours && old != new_dir {
+                let _ = std::fs::remove_dir_all(&old);
+            }
+        }
+    }
+}
+
+/// 写到独立随机私有临时目录（0700，文件 0600）并用系统浏览器/WebView 宿主打开。
 pub fn open_editor(doc: &Document, title: &str) -> std::io::Result<PathBuf> {
-    let dir = std::env::temp_dir().join("marktext-reader-web");
-    let page = write_editor(doc, title, &dir)?;
+    let dir = create_unique_private_dir()?;
+    let page = match write_editor_inner(doc, title, &dir, true) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+    };
+    cleanup_previous_editor_dir(&dir);
     #[cfg(target_os = "macos")]
     let opener = "open";
     #[cfg(target_os = "windows")]
@@ -408,7 +540,11 @@ mod tests {
             assert!(page.contains(needle), "missing {needle}");
         }
         // 默认不得擅自把 PlantUML 源码发往在线服务器：仅显式按钮引用在线地址
-        assert_eq!(page.matches("plantuml.com").count(), 3, "在线地址只应出现在常量/按钮/提示中");
+        assert_eq!(
+            page.matches("plantuml.com").count(),
+            3,
+            "在线地址只应出现在常量/按钮/提示中"
+        );
     }
 
     #[test]
@@ -419,13 +555,77 @@ mod tests {
         let page = write_editor(&doc, "t", &dir).unwrap();
         assert!(page.exists());
         for name in [
-            "katex.min.js", "katex.min.css", "mhchem.min.js", "mermaid.min.js",
-            "plantuml-encoder.js", "LICENSE-katex.txt", "LICENSE-mermaid.txt",
+            "katex.min.js",
+            "katex.min.css",
+            "mhchem.min.js",
+            "mermaid.min.js",
+            "plantuml-encoder.js",
+            "LICENSE-katex.txt",
+            "LICENSE-mermaid.txt",
             "fonts/KaTeX_Main-Regular.woff2",
         ] {
             let p = dir.join("assets").join(name);
-            assert!(std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0) > 0, "missing {name}");
+            assert!(
+                std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0) > 0,
+                "missing {name}"
+            );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn private_temp_dir_is_unique_and_not_fixed() {
+        // BUG06: 曾用固定 temp/marktext-reader-web，可预埋 symlink/他人可读
+        let a = create_unique_private_dir().unwrap();
+        let b = create_unique_private_dir().unwrap();
+        assert_ne!(a, b);
+        assert_ne!(a.file_name().unwrap(), "marktext-reader-web");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for d in [&a, &b] {
+                let mode = std::fs::metadata(d).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "{d:?}");
+            }
+        }
+        // 私有写：文件 0600，资源齐全
+        let doc = reader_core::parse(SRC);
+        let page = write_editor_inner(&doc, "t", &a, true).unwrap();
+        assert!(page.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&page).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let mode = std::fs::metadata(a.join("assets"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_temp_dir_skips_preplanted_symlink() {
+        let base = create_unique_private_dir().unwrap();
+        let victim = base.join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        let planted = base.join("marktext-reader-web-planted");
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        let fallback = base.join("marktext-reader-web-fallback");
+        let got =
+            create_unique_private_dir_in([planted.clone(), fallback.clone()].into_iter()).unwrap();
+        assert_eq!(got, fallback);
+        // 受害目录未被写入，符号链接原样
+        assert_eq!(std::fs::read_dir(&victim).unwrap().count(), 0);
+        assert!(std::fs::symlink_metadata(&planted)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

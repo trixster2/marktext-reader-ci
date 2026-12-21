@@ -1,0 +1,16 @@
+marktext-reader android sync info
+jni-api=2
+core-version=0.1.0
+62369a398a8307503d9796d8e8826bc15b9a943e038e51ea120b4207e5d5e7e6  crates/core/src/atomic.rs
+4792d63f34020e45eeaf29c1ab4ad78689611620e05effe97ec2640ea45dd5b1  crates/core/src/export.rs
+4fa43f128e19580f906e3d4932c7e938d572283256437d38925814b5a43152b0  crates/core/src/lib.rs
+1499a740dc6bdbe43b117f2b4317ff29862625af49b6d5b99829e4cabb3db368  crates/core/src/model.rs
+a161ace5b805aefebff14ceff55b8b8e8094369d9c9e79764607b55f20420c85  crates/core/src/parse.rs
+37c7767926c83aa5b5c66a5c959e254d4d7d57c04a8748f59c63c16a8a2f358c  crates/core/src/render.rs
+df8bf4809e7e179a00bc64b69f8b34339f62b48fd868e0517977fa66188321af  crates/core/src/sanitize.rs
+d0f0d9f1464540f9476e270528ab0d84348dc699c009157d99b7d07b545f87ac  crates/core/Cargo.toml
+68afc429d23f102deadee2677dec827da98afb4925364a98e40c1c688ca95592  crates/android-jni/src/lib.rs
+a1bf0874af64c4b5ceaa4ee1b744c73475b6be7a8dbd23160bc5d08765386ecb  crates/gui/src/themes.rs
+fa140498b8cfc8302cbe5e7cb1bdbc1f952bc38b3fa258ede09e73edbf9a74bc  katex.min.js
+a8a6a6f805b074a8261a2825c86f99c8054acb3b35f50bb7e24a4f9f2c3c3b9f  mermaid.min.js
+b337c5be721fe93ea30d127d45fe7892592118639c1eb193a2dbdd7d2433b55b  demo.md
