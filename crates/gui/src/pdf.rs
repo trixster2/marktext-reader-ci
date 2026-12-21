@@ -610,7 +610,7 @@ fn inline_runs(inlines: &[Inline], style: &Style, ctx: &DocCtx, out: &mut Vec<Ru
                     .footnotes
                     .get(id)
                     .map(|n| format!("[{n}]"))
-                    .unwrap_or_else(|| format!("[{id}]"));
+                    .unwrap_or_else(|| format!("[{}]", sanitize(id)));
                 let mut st = style.clone();
                 st.size *= 0.72;
                 st.rise += style.size * 0.38;
@@ -1053,7 +1053,7 @@ impl<'a> Builder<'a> {
                     c.bar = Some((ctx.indent + 2.0, th.accent));
                     c.bg = Some(th.panel.blend(th.bg, 0.45));
                 }
-                c.indent += 18.0;
+                c.indent = (c.indent + 18.0).min(self.content_w * 0.65);
                 if c.color.is_none() {
                     c.color = Some(th.text.blend(th.muted, 0.35));
                 }
@@ -1070,7 +1070,7 @@ impl<'a> Builder<'a> {
                     c.bar = Some((ctx.indent + 2.0, color));
                     c.bg = Some(color.blend(th.bg, if th.dark { 0.82 } else { 0.9 }));
                 }
-                c.indent += 18.0;
+                c.indent = (c.indent + 18.0).min(self.content_w * 0.65);
                 // 标签行与正文同享竖条/底色，且不许孤悬页底
                 let mut ops = c.decor_ops(20.0, self.content_w);
                 let mut run = Run::plain(label.to_string(), 11.0, color);
@@ -1271,7 +1271,7 @@ impl<'a> Builder<'a> {
         let marker_w = 22.0;
         for (i, item) in items.iter().enumerate() {
             let mut c = ctx.clone();
-            c.indent += marker_w;
+            c.indent = (c.indent + marker_w).min(self.content_w * 0.65);
             let first_is_para = matches!(item.blocks.first(), Some(Block::Paragraph(_)));
             let start_idx = self.items.len();
             if first_is_para {
@@ -1306,7 +1306,7 @@ impl<'a> Builder<'a> {
                 .unwrap_or(14.0);
             let marker_ops = self.marker_ops(
                 ordered,
-                start + i as u64,
+                start.saturating_add(i as u64),
                 item.checked,
                 ctx.indent,
                 marker_w,
@@ -1834,6 +1834,7 @@ fn table_col_widths(natural: &[f32], avail: f32) -> Vec<f32> {
     if cols == 0 {
         return Vec::new();
     }
+    let avail = avail.max(20.0);
     let min_w = if cols * 44 > avail as usize {
         30.0
     } else {
@@ -1927,17 +1928,25 @@ fn code_line_runs(code: &str, lang: Option<&str>, th: PdfTheme, size: f32) -> Ve
         }
     }
     ranges.push((start, code.len()));
+    let mut si = 0usize;
+    let sections = &job.sections;
     ranges
         .into_iter()
         .map(|(ls, le)| {
+            while si < sections.len() && sections[si].byte_range.end <= ls {
+                si += 1;
+            }
             let mut runs = Vec::new();
-            for sec in &job.sections {
+            let mut k = si;
+            while k < sections.len() && sections[k].byte_range.start < le {
+                let sec = &sections[k];
                 let (s, e) = (sec.byte_range.start.max(ls), sec.byte_range.end.min(le));
                 if s < e {
                     let mut r = Run::plain(sanitize(&job.text[s..e]), size, rgb(sec.format.color));
                     r.mono = true;
                     runs.push(r);
                 }
+                k += 1;
             }
             if runs.is_empty() {
                 let mut r = Run::plain(String::new(), size, th.text);
@@ -1967,11 +1976,11 @@ fn trim_trailing_empty(mut lines: Vec<Vec<Run>>, code: &str) -> Vec<Vec<Run>> {
 
 /// 代码行折行：保留前导空格，优先在空格/标点后断（位置须过半），否则硬断。
 fn wrap_code_line(runs: &[Run], avail: f32) -> Vec<Vec<Run>> {
-    // 展开成 (字符, 样式模板)
-    let mut chars: Vec<(char, Run)> = Vec::new();
-    for run in runs {
+    // 展开成 (字符, run 下标)，避免逐字符克隆 Run/String（O(N^2) 内存）
+    let mut chars: Vec<(char, usize)> = Vec::new();
+    for (ri, run) in runs.iter().enumerate() {
         for c in run.text.chars() {
-            chars.push((c, run.clone()));
+            chars.push((c, ri));
         }
     }
     if chars.is_empty() {
@@ -1988,7 +1997,7 @@ fn wrap_code_line(runs: &[Run], avail: f32) -> Vec<Vec<Run>> {
         let mut j = i;
         let mut last_break: Option<usize> = None;
         while j < chars.len() {
-            let cw = char_w(chars[j].0, &chars[j].1);
+            let cw = char_w(chars[j].0, &runs[chars[j].1]);
             if w + cw > seg_avail && j > i {
                 break;
             }
@@ -2005,11 +2014,11 @@ fn wrap_code_line(runs: &[Run], avail: f32) -> Vec<Vec<Run>> {
         };
         // 组装 runs（合并同色相邻字符），行尾空格去掉
         let mut seg: Vec<Run> = Vec::new();
-        for (c, tpl) in &chars[i..end] {
+        for &(c, ri) in &chars[i..end] {
+            let tpl = &runs[ri];
             if let Some(last) = seg.last_mut() {
-                let last: &mut Run = last;
                 if last.same_style(tpl) {
-                    last.text.push(*c);
+                    last.text.push(c);
                     continue;
                 }
             }
@@ -2074,7 +2083,7 @@ fn doc_title(doc: &Document, opts: &PdfOptions) -> String {
     }
     if let Some(fm) = &doc.front_matter {
         for line in fm.text.lines() {
-            if let Some(v) = line.trim().strip_prefix("title:") {
+            if let Some(v) = line.trim_start().strip_prefix("title:") {
                 let v = v.trim().trim_matches(|c| c == '"' || c == '\'');
                 if !v.is_empty() {
                     return sanitize(v);
@@ -2086,7 +2095,11 @@ fn doc_title(doc: &Document, opts: &PdfOptions) -> String {
 }
 
 fn layout_document(doc: &Document, opts: &PdfOptions) -> Layout {
-    let margin = opts.margin.clamp(36.0, 90.0);
+    let margin = if opts.margin.is_finite() {
+        opts.margin.clamp(36.0, 90.0)
+    } else {
+        56.0
+    };
     let content_w = PAGE_W - margin * 2.0;
     let content_h = PAGE_H - CONTENT_TOP - CONTENT_BOTTOM;
     let footnotes: HashMap<String, usize> = doc
@@ -2225,8 +2238,11 @@ fn layout_document(doc: &Document, opts: &PdfOptions) -> Layout {
                     section: None,
                 });
                 y = 0.0;
-                // 表格跨页重复表头
-                if item.repeat_first_unit && ui > 0 {
+                // 表格跨页重复表头（仅当表头自身放得下且给数据行留出空间）
+                if item.repeat_first_unit
+                    && ui > 0
+                    && item.units[0].height + unit.height <= content_h
+                {
                     let head = item.units[0].clone();
                     y += head.height;
                     pages.last_mut().unwrap().units.push((0.0, head));
@@ -2821,13 +2837,14 @@ fn assemble(opts: &PdfOptions, layout: &Layout) -> Vec<u8> {
     objs[3] = Some(stream_obj(cmap.as_bytes()));
 
     // 元数据
+    let now = creation_date();
     objs[4] = Some(
         format!(
             "<< /Title <{}> /Creator (marktext-reader) /Producer (marktext-reader pdf.rs) \
          /CreationDate ({}) /ModDate ({}) >>",
             hex_utf16be_bom(&layout.title),
-            creation_date(),
-            creation_date()
+            now,
+            now
         )
         .into_bytes(),
     );
@@ -2967,7 +2984,9 @@ fn shift_op(op: &Op, dy: f32) -> Op {
 }
 
 fn stream_obj(data: &[u8]) -> Vec<u8> {
-    let mut v = format!("<< /Length {} >>\nstream\n", data.len()).into_bytes();
+    use std::io::Write as _;
+    let mut v = Vec::with_capacity(data.len() + 48);
+    let _ = write!(v, "<< /Length {} >>\nstream\n", data.len());
     v.extend_from_slice(data);
     v.extend_from_slice(b"\nendstream");
     v
@@ -2980,12 +2999,17 @@ fn to_unicode_cmap(chars: &BTreeSet<char>) -> String {
          /CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n\
          1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
     );
-    let list: Vec<char> = chars.iter().copied().collect();
+    use std::fmt::Write as _;
+    let list: Vec<char> = chars
+        .iter()
+        .copied()
+        .filter(|&c| (c as u32) <= 0xFFFF)
+        .collect();
     for chunk in list.chunks(100) {
-        s.push_str(&format!("{} beginbfchar\n", chunk.len()));
+        let _ = writeln!(s, "{} beginbfchar", chunk.len());
         for c in chunk {
             let code = *c as u32;
-            s.push_str(&format!("<{code:04X}> <{code:04X}>\n"));
+            let _ = writeln!(s, "<{code:04X}> <{code:04X}>");
         }
         s.push_str("endbfchar\n");
     }

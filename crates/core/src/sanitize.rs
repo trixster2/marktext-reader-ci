@@ -110,13 +110,23 @@ const VOID_TAGS: &[&str] = &["br", "hr", "img", "source", "wbr"];
 /// `data_image` 为真时额外放行 data:image/*（<img> 场景，脚本不执行）。
 pub fn is_safe_url(url: &str, data_image: bool) -> bool {
     let decoded = decode_entities(url);
+    is_safe_decoded_url(&decoded, data_image)
+}
+
+fn is_safe_decoded_url(decoded: &str, data_image: bool) -> bool {
     // 浏览器解析 URL 时删除所有 tab/LF/CR，并剥首尾 C0 控制符与空格
     // 保守口径：去掉全部 C0 控制符与 DEL 再判 scheme（java\0script: 等一律按
     // 去掉控制符后的 scheme 判定，宁可误拦含控制符的怪 URL）
-    let cleaned: String = decoded
-        .chars()
-        .filter(|c| (*c as u32) > 0x1f && (*c as u32) != 0x7f)
-        .collect();
+    let cleaned: std::borrow::Cow<'_, str> = if decoded.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        std::borrow::Cow::Owned(
+            decoded
+                .chars()
+                .filter(|c| (*c as u32) > 0x1f && (*c as u32) != 0x7f)
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(decoded)
+    };
     let s = cleaned.trim_matches(|c: char| (c as u32) <= 0x20);
     let Some(colon) = s.find(':') else {
         return true;
@@ -228,7 +238,7 @@ fn esc_attr_into(s: &str, out: &mut String) {
 /// on* 事件属性、style、srcset、formaction、xlink:href 等一律不在白名单内。
 fn allowed_attr(tag: &str, name: &str, value: &str) -> Option<String> {
     let v = decode_entities(value);
-    let url = |data_image: bool| is_safe_url(&v, data_image).then_some(v.clone());
+    let url = |data_image: bool| is_safe_decoded_url(&v, data_image).then_some(v.clone());
     let numeric = |v: &str| {
         let t = v.trim().trim_end_matches('%');
         (!t.is_empty() && t.chars().all(|c| c.is_ascii_digit())).then(|| v.to_string())
@@ -264,7 +274,8 @@ fn allowed_attr(tag: &str, name: &str, value: &str) -> Option<String> {
         ("td" | "th", "align") if matches!(v.as_str(), "left" | "center" | "right") => Some(v),
         ("ol", "start") | ("li", "value") => {
             let t = v.trim();
-            (!t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '-')).then(|| v.clone())
+            let digits = t.strip_prefix('-').unwrap_or(t);
+            (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then(|| v.clone())
         }
         ("time", "datetime") => Some(v),
         ("details", "open") => Some(String::new()),
@@ -351,7 +362,21 @@ pub fn sanitize_html(input: &str) -> String {
                     } else {
                         Some((drop_tag, depth - 1))
                     };
-                } else if !VOID_TAGS.contains(&name.as_str()) {
+                } else if !VOID_TAGS.contains(&name.as_str())
+                    && !matches!(
+                        drop_tag,
+                        "script"
+                            | "style"
+                            | "textarea"
+                            | "title"
+                            | "iframe"
+                            | "xmp"
+                            | "noembed"
+                            | "noframes"
+                            | "noscript"
+                            | "plaintext"
+                    )
+                {
                     dropping = Some((drop_tag, depth + 1));
                 }
             }
@@ -385,15 +410,16 @@ pub fn sanitize_html(input: &str) -> String {
         // 开标签：解析属性（首个同名属性胜出，与浏览器一致），白名单过滤后重建。
         // 先收集再输出：target=_blank 时须把 noopener/noreferrer 合并进已有 rel
         // （如 rel=nofollow 不能成为绕过 noopener 的口子），去重保序。
-        let mut seen: Vec<String> = Vec::new();
         let mut kept: Vec<(String, String)> = Vec::new();
+        let mut seen_dropped: Vec<String> = Vec::new();
         for (aname, avalue) in parse_attrs(inner) {
-            if seen.contains(&aname) {
+            if kept.iter().any(|(n, _)| n == &aname) || seen_dropped.contains(&aname) {
                 continue;
             }
-            seen.push(aname.clone());
             if let Some(v) = allowed_attr(&name, &aname, &avalue) {
                 kept.push((aname, v));
+            } else {
+                seen_dropped.push(aname);
             }
         }
         if name == "a" && kept.iter().any(|(n, v)| n == "target" && v == "_blank") {

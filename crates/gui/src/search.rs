@@ -54,26 +54,43 @@ pub fn replace_all(
         return Ok((text.to_string(), 0));
     }
     let re = compile(pattern, opts)?;
-    let n = re.find_iter(text).count();
+    // 单遍替换 + 实时展开上限检查（防 $0$0... 捕获组膨胀绕过预估）
+    const MAX_REPLACE_OUTPUT: usize = 64 * 1024 * 1024;
+    let mut out = String::with_capacity(text.len().min(MAX_REPLACE_OUTPUT));
+    let mut last = 0usize;
+    let mut n = 0usize;
+    let mut scratch = String::new();
+    for caps in re.captures_iter(text) {
+        let m = caps.get(0).unwrap();
+        let prefix = &text[last..m.start()];
+        if out.len().saturating_add(prefix.len()) > MAX_REPLACE_OUTPUT {
+            return Err("替换结果过大，已拒绝".to_string());
+        }
+        out.push_str(prefix);
+        if opts.regex {
+            scratch.clear();
+            caps.expand(replacement, &mut scratch);
+            if out.len().saturating_add(scratch.len()) > MAX_REPLACE_OUTPUT {
+                return Err("替换结果过大，已拒绝".to_string());
+            }
+            out.push_str(&scratch);
+        } else {
+            if out.len().saturating_add(replacement.len()) > MAX_REPLACE_OUTPUT {
+                return Err("替换结果过大，已拒绝".to_string());
+            }
+            out.push_str(replacement);
+        }
+        last = m.end();
+        n += 1;
+    }
     if n == 0 {
         return Ok((text.to_string(), 0));
     }
-    // 替换展开上限：海量命中 × 长替换串可把输出撑到 GB 级，先估算拒绝
-    const MAX_REPLACE_OUTPUT: usize = 64 * 1024 * 1024;
-    if text
-        .len()
-        .saturating_add(n.saturating_mul(replacement.len()))
-        > MAX_REPLACE_OUTPUT
-    {
-        return Err(format!("替换结果过大（{n} 处命中），已拒绝"));
+    let tail = &text[last..];
+    if out.len().saturating_add(tail.len()) > MAX_REPLACE_OUTPUT {
+        return Err("替换结果过大，已拒绝".to_string());
     }
-    // 普通模式下 $ 是字面量，不能被当捕获组展开
-    let out = if opts.regex {
-        re.replace_all(text, replacement).into_owned()
-    } else {
-        re.replace_all(text, regex::NoExpand(replacement))
-            .into_owned()
-    };
+    out.push_str(tail);
     Ok((out, n))
 }
 

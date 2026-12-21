@@ -13,7 +13,7 @@ fn bench<T>(label: &str, iters: usize, mut f: impl FnMut() -> T) {
         black_box(f());
         times.push(t.elapsed().as_secs_f64() * 1000.0);
     }
-    times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    times.sort_by(f64::total_cmp);
     let mean = times.iter().sum::<f64>() / times.len() as f64;
     println!("| {label} | {:.2} | {:.2} |", times[0], mean);
 }
@@ -25,7 +25,8 @@ fn main() {
     let iters: usize = std::env::args()
         .nth(2)
         .and_then(|s| s.parse().ok())
-        .unwrap_or(30);
+        .unwrap_or(30)
+        .max(1);
     let src = std::fs::read_to_string(&path).unwrap();
     println!(
         "文件 {path}: {:.2} MB, {iters} 次/项",

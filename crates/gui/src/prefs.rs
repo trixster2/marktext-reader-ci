@@ -159,17 +159,23 @@ impl Preferences {
                 "language" => p.language = unesc(v),
                 "fontSize" => {
                     if let Ok(x) = v.parse::<f32>() {
-                        p.font_size = x.clamp(11.0, 28.0);
+                        if x.is_finite() {
+                            p.font_size = x.clamp(11.0, 28.0);
+                        }
                     }
                 }
                 "lineHeight" => {
                     if let Ok(x) = v.parse::<f32>() {
-                        p.line_height = x.clamp(1.1, 2.2);
+                        if x.is_finite() {
+                            p.line_height = x.clamp(1.1, 2.2);
+                        }
                     }
                 }
                 "editorLineWidth" => {
                     if let Ok(x) = v.parse::<f32>() {
-                        p.max_width = x.clamp(520.0, 1400.0);
+                        if x.is_finite() {
+                            p.max_width = x.clamp(520.0, 1400.0);
+                        }
                     }
                 }
                 "autoSave" => p.auto_save = bool_v,

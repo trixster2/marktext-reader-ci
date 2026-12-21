@@ -121,10 +121,6 @@ def gen_java(themes, src_name):
         "        for (int i = 0; i < ID.length; i++) if (ID[i].equals(id)) return i;",
         "        return 0;",
         "    }",
-        "    static int firstOf(boolean dark) {",
-        "        for (int i = 0; i < ID.length; i++) if (DARK[i] == dark) return i;",
-        "        return 0;",
-        "    }",
         "}",
     ]
     return "\n".join(lines) + "\n"

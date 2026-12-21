@@ -19,7 +19,13 @@ fn main() -> ExitCode {
             "--search" => {
                 mode = "search";
                 i += 1;
-                needle = args.get(i).cloned().unwrap_or_default();
+                match args.get(i) {
+                    Some(v) => needle = v.clone(),
+                    None => {
+                        eprintln!("--search 缺少关键词参数");
+                        return ExitCode::FAILURE;
+                    }
+                }
             }
             "-h" | "--help" => {
                 println!("用法: reader <file.md> [--html|--md|--toc|--info|--search 关键词]");
@@ -66,7 +72,7 @@ fn main() -> ExitCode {
             for t in doc.toc() {
                 println!(
                     "{}{}  (#{}, block {})",
-                    "  ".repeat((t.level - 1) as usize),
+                    "  ".repeat(t.level.saturating_sub(1) as usize),
                     t.title,
                     t.slug,
                     t.block_index

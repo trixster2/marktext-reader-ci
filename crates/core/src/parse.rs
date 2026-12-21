@@ -327,21 +327,32 @@ impl<'a> Cursor<'a> {
                         out.push(list);
                     }
                 }
-                Event::Start(Tag::Table(aligns)) => out.push(self.table(aligns)),
+                Event::Start(Tag::Table(aligns)) => {
+                    if self.depth >= MAX_NESTING_DEPTH {
+                        let mut inlines = self.flatten_until(TagEnd::Table);
+                        self.mark_flattened(&mut inlines);
+                        out.push(Block::Paragraph(inlines));
+                    } else {
+                        self.depth += 1;
+                        let tbl = self.table(aligns);
+                        self.depth -= 1;
+                        out.push(tbl);
+                    }
+                }
                 Event::Rule => out.push(Block::Rule),
                 Event::Html(h) | Event::InlineHtml(h) => out.push(Block::Html(h.to_string())),
                 Event::Start(Tag::FootnoteDefinition(id)) => {
-                    // 首个定义胜出（Muya transformFootnotes 同规则），HashSet O(1) 判重
-                    let fresh = !self.footnote_ids.contains(id.as_ref());
-                    if fresh {
-                        self.footnote_ids.insert(id.to_string());
-                    }
+                    // 首个定义胜出（Muya transformFootnotes 同规则），HashSet 单次查找判重
+                    let owned_id = if self.footnote_ids.contains(id.as_ref()) {
+                        None
+                    } else {
+                        let s = id.to_string();
+                        self.footnote_ids.insert(s.clone());
+                        Some(s)
+                    };
                     let children = self.nested_blocks(TagEnd::FootnoteDefinition);
-                    if fresh {
-                        self.footnotes.push(FootnoteDef {
-                            id: id.to_string(),
-                            children,
-                        });
+                    if let Some(id) = owned_id {
+                        self.footnotes.push(FootnoteDef { id, children });
                     }
                 }
                 Event::TaskListMarker(checked) => self.task_marker = Some(checked),
@@ -382,12 +393,11 @@ impl<'a> Cursor<'a> {
         while let Some(ev) = self.next() {
             match ev {
                 Event::Start(Tag::Item) => {
-                    self.task_marker = None;
+                    let prev_marker = self.task_marker.take();
                     let blocks = self.blocks(Some(TagEnd::Item));
-                    items.push(ListItem {
-                        checked: self.task_marker,
-                        blocks,
-                    });
+                    let checked = self.task_marker;
+                    self.task_marker = prev_marker;
+                    items.push(ListItem { checked, blocks });
                 }
                 Event::End(TagEnd::List(_)) => break,
                 _ => {}
@@ -487,15 +497,18 @@ impl<'a> Cursor<'a> {
         while let Some(ev) = self.next() {
             match ev {
                 Event::End(end) if Some(end) == until => return (out, true),
-                ev @ Event::Start(
+                ev @ (Event::Start(
                     Tag::Paragraph
                     | Tag::Heading { .. }
                     | Tag::List(_)
                     | Tag::BlockQuote(_)
                     | Tag::CodeBlock(_)
                     | Tag::Table(_)
+                    | Tag::FootnoteDefinition(_)
                     | Tag::Item,
-                ) => {
+                )
+                | Event::Rule
+                | Event::Html(_)) => {
                     self.push_back(ev);
                     return (out, false);
                 }

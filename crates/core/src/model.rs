@@ -161,15 +161,17 @@ pub struct TocEntry {
 pub fn github_slug(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last_dash = false;
-    for c in text.trim().to_lowercase().chars() {
-        if c.is_alphanumeric() || c == '_' {
-            out.push(c);
-            last_dash = false;
-        } else if c.is_whitespace() || c == '-' {
-            if !last_dash && !out.is_empty() {
-                out.push('-');
+    for orig in text.trim().chars() {
+        for c in orig.to_lowercase() {
+            if c.is_alphanumeric() || c == '_' {
+                out.push(c);
+                last_dash = false;
+            } else if c.is_whitespace() || c == '-' {
+                if !last_dash && !out.is_empty() {
+                    out.push('-');
+                }
+                last_dash = true;
             }
-            last_dash = true;
         }
     }
     while out.ends_with('-') {
@@ -193,11 +195,15 @@ impl Slugger {
         if self.used.insert(base.clone()) {
             return base;
         }
-        let n = self.next_suffix.entry(base.clone()).or_insert(1);
+        if !self.next_suffix.contains_key(&base) {
+            self.next_suffix.insert(base.clone(), 1);
+        }
+        let n = self.next_suffix.get_mut(&base).unwrap();
         loop {
             let candidate = format!("{base}-{n}");
             *n += 1;
-            if self.used.insert(candidate.clone()) {
+            if !self.used.contains(&candidate) {
+                self.used.insert(candidate.clone());
                 return candidate;
             }
         }
@@ -695,7 +701,13 @@ impl Document {
                                 head.len()
                             ));
                         }
-                        stats.nodes += head.len() + rows.iter().map(|r| r.len()).sum::<usize>();
+                        stats.nodes = stats.nodes.saturating_add(head.len());
+                        for r in rows {
+                            stats.nodes = stats.nodes.saturating_add(r.len());
+                            if stats.nodes > max_nodes {
+                                return Err(format!("AST 节点过多（>{max_nodes}）"));
+                            }
+                        }
                         if stats.nodes > max_nodes {
                             return Err(format!("AST 节点过多（>{max_nodes}）"));
                         }

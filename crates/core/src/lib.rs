@@ -60,8 +60,9 @@ pub fn decode_bytes(bytes: &[u8]) -> String {
 /// 同 decode_bytes，但 UTF-8 输入零拷贝借用（大文件少一份整篇拷贝）
 pub fn decode_bytes_cow(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
-    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return decode_bytes_cow(rest);
+    let mut bytes = bytes;
+    while let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        bytes = rest;
     }
     if bytes.starts_with(&[0xFF, 0xFE]) {
         return Cow::Owned(encoding_rs::UTF_16LE.decode(bytes).0.into_owned());
@@ -81,8 +82,11 @@ pub fn decode_bytes_cow(bytes: &[u8]) -> std::borrow::Cow<'_, str> {
 pub fn read_text_file(path: &Path) -> std::io::Result<String> {
     // 先查大小再读，避免把几个 GB 的文件整篇读进内存才发现过大
     let len = std::fs::metadata(path)?.len();
-    check_input_size(len as usize)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    if len > MAX_INPUT_BYTES as u64 {
+        let len_usize = usize::try_from(len).unwrap_or(usize::MAX);
+        check_input_size(len_usize)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    }
     let bytes = std::fs::read(path)?;
     check_input_size(bytes.len())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;

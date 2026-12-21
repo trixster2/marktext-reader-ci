@@ -238,8 +238,9 @@ document.querySelectorAll('.mermaid').forEach(function(el){
 /* ---------- PlantUML：原版为服务器渲染；默认占位+导出，不擅自联网 ---------- */
 var PLANTUML_ONLINE='https://www.plantuml.com/plantuml';
 function plantumlServer(){
-  if(window.__plantumlServer) return window.__plantumlServer;
-  try{ return localStorage.getItem('plantumlServer')||''; }catch(e){ return ''; }
+  var s=window.__plantumlServer||'';
+  if(!s){ try{ s=localStorage.getItem('plantumlServer')||''; }catch(e){ s=''; } }
+  return /^https?:\/\//i.test(s)?s:'';
 }
 async function renderPlantuml(el, serverOverride){
   var code=el.dataset.code||'';

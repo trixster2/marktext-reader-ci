@@ -9,7 +9,8 @@ final class Fallback {
     private Fallback() {}
 
     static String esc(String s) {
-        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                .replace("\"", "&quot;").replace("'", "&#39;");
     }
 
     private static String hex(int argb) {
@@ -18,6 +19,8 @@ final class Fallback {
 
     static String render(String md, int theme, int fontPct, int linePct) {
         int t = Math.max(0, Math.min(theme, Themes.ID.length - 1));
+        fontPct = Math.max(70, Math.min(fontPct, 160));
+        linePct = Math.max(110, Math.min(linePct, 220));
         StringBuilder h = new StringBuilder();
         h.append("<!DOCTYPE html><html><head><meta charset=\"utf-8\">")
          .append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
@@ -41,10 +44,13 @@ final class Fallback {
             if (s.startsWith("#")) {
                 int lvl = 0;
                 while (lvl < s.length() && s.charAt(lvl) == '#') lvl++;
-                lvl = Math.min(lvl, 6);
-                String title = s.substring(lvl).trim();
-                h.append("<h").append(lvl).append(" id=\"").append(esc(slug(title))).append("\">")
-                 .append(esc(title)).append("</h").append(lvl).append(">");
+                if (lvl >= 1 && lvl <= 6 && (lvl == s.length() || s.charAt(lvl) == ' ' || s.charAt(lvl) == '\t')) {
+                    String title = s.substring(lvl).trim();
+                    h.append("<h").append(lvl).append(" id=\"").append(esc(slug(title))).append("\">")
+                     .append(esc(title)).append("</h").append(lvl).append(">");
+                    continue;
+                }
+                h.append("<p>").append(inline(esc(s))).append("</p>");
             } else if (s.equals("---") || s.equals("***")) {
                 h.append("<hr>");
             } else {
@@ -65,19 +71,27 @@ final class Fallback {
     }
 
     static String slug(String title) {
-        return title.trim().toLowerCase().replaceAll("\\s+", "-");
+        return title.trim().toLowerCase(java.util.Locale.ROOT).replaceAll("\\s+", "-");
     }
 
     static String toc(String md) {
         StringBuilder out = new StringBuilder();
+        boolean inCode = false;
         for (String line : md.split("\n")) {
             String s = line.trim();
+            if (s.startsWith("```")) {
+                inCode = !inCode;
+                continue;
+            }
+            if (inCode) continue;
             if (s.startsWith("#")) {
                 int lvl = 0;
                 while (lvl < s.length() && s.charAt(lvl) == '#') lvl++;
-                String title = s.substring(lvl).trim();
-                out.append(lvl).append('\t').append(slug(title)).append('\t')
-                   .append(title.replace('\t', ' ')).append('\n');
+                if (lvl >= 1 && lvl <= 6 && (lvl == s.length() || s.charAt(lvl) == ' ' || s.charAt(lvl) == '\t')) {
+                    String title = s.substring(lvl).trim();
+                    out.append(lvl).append('\t').append(slug(title)).append('\t')
+                       .append(title.replace('\t', ' ')).append('\n');
+                }
             }
         }
         return out.toString();

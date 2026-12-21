@@ -681,9 +681,11 @@ impl App {
         if was_active {
             self.editing_block = None;
         }
-        if self.pending_close == Some(idx) {
-            self.pending_close = None;
-        }
+        self.pending_close = self.pending_close.and_then(|p| match p.cmp(&idx) {
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Greater => Some(p - 1),
+            std::cmp::Ordering::Less => Some(p),
+        });
     }
 
     /// 保存全部 dirty 标签（退出保护用）；任一失败/取消则中止并切到该标签。
@@ -1481,7 +1483,10 @@ fn draw_mermaid(ui: &mut egui::Ui, code: &str, pal: Palette, fs: f32) -> bool {
     let node = |nodes: &mut Vec<(String, String)>, tok: &str| -> String {
         let tok = tok.trim().trim_end_matches(';');
         let (id, label) = if let Some(open) = tok.find(['[', '(', '{']) {
-            let close = tok.rfind([']', ')', '}']).unwrap_or(tok.len());
+            let close = tok[open + 1..]
+                .rfind([']', ')', '}'])
+                .map(|rel| open + 1 + rel)
+                .unwrap_or(tok.len());
             (
                 tok[..open].trim().to_string(),
                 tok[open + 1..close].trim_matches('"').to_string(),
@@ -1947,6 +1952,7 @@ impl eframe::App for App {
         if ctrl_n {
             self.tabs.push(Tab::new(None, String::new()));
             self.active = self.tabs.len() - 1;
+            self.editing_block = None;
         }
         if ctrl_o {
             if let Some(p) = rfd::FileDialog::new()
@@ -1956,11 +1962,13 @@ impl eframe::App for App {
                 self.open_file(p);
             }
         }
-        if ctrl_z {
-            self.undo_active();
-        }
-        if ctrl_y {
-            self.redo_active();
+        if !ctx.wants_keyboard_input() {
+            if ctrl_z {
+                self.undo_active();
+            }
+            if ctrl_y {
+                self.redo_active();
+            }
         }
 
         // 顶栏菜单
@@ -2244,6 +2252,7 @@ impl eframe::App for App {
         if self.tabs[self.active].changed_on_disk {
             let name = self.tabs[self.active].title(s.untitled);
             egui::Window::new(&name)
+                .id(egui::Id::new(("disk_conflict", self.active)))
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
@@ -3117,7 +3126,13 @@ fn main() -> eframe::Result {
         };
         let doc = reader_core::parse(&src);
         let title = doc.title().unwrap_or_else(|| "untitled".into());
-        let page = web::write_editor(&doc, &title, Path::new(&args[2])).expect("write web editor");
+        let page = match web::write_editor(&doc, &title, Path::new(&args[2])) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("写入 Web 编辑器失败：{e}");
+                std::process::exit(1);
+            }
+        };
         println!("{}", page.display());
         return Ok(());
     }

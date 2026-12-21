@@ -1112,7 +1112,7 @@ public class MainActivity extends Activity {
         lastSnapshot = prev;
         if (editorOpen) {
             editor.setText(prev);
-            editor.setSelection(Math.min(prev.length(), editor.getSelectionStart()));
+            editor.setSelection(Math.max(0, Math.min(prev.length(), editor.getSelectionStart())));
         } else {
             markdown = prev;
             render();
@@ -1233,7 +1233,13 @@ public class MainActivity extends Activity {
     }
 
     private String jsString(String s) {
-        return "'" + s.replace("\\", "\\\\").replace("'", "\\'") + "'";
+        return "'" + s.replace("\\", "\\\\")
+            .replace("'", "\\'")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+            .replace("</", "<\\/") + "'";
     }
 
     /** 查找/替换引擎：语义对齐桌面 search.rs（普通字面量/正则/全词/大小写，
@@ -1310,7 +1316,7 @@ public class MainActivity extends Activity {
         } catch (PatternSyntaxException e) {
             Log.w("MarkTextReader", "正则不合法", e);
             searchInfo.setText(L("正则不合法：", "Invalid regex: ") + e.getDescription());
-        } catch (IndexOutOfBoundsException e) {
+        } catch (IndexOutOfBoundsException | IllegalArgumentException e) {
             Log.w("MarkTextReader", "替换引用不合法", e);
             searchInfo.setText(L("替换引用不合法：", "Invalid replacement: ") + e.getMessage());
         }

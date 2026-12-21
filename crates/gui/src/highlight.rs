@@ -155,6 +155,9 @@ pub fn highlight(code: &str, lang: Option<&str>, font: FontId, c: CodeColors) ->
             while i < chars.len() && chars[i] != q && chars[i] != '\n' {
                 if chars[i] == '\\' {
                     i += 1;
+                    if i >= chars.len() {
+                        break;
+                    }
                 }
                 i += 1;
             }
@@ -205,27 +208,54 @@ pub fn highlight(code: &str, lang: Option<&str>, font: FontId, c: CodeColors) ->
 
 /// LaTeX -> 近似 Unicode 排版（KaTeX 占位渲染）：希腊字母、上下标、分数、根号、常用符号。
 pub fn math_pretty(tex: &str) -> String {
+    math_pretty_depth(tex, 0)
+}
+
+fn math_pretty_depth(tex: &str, depth: usize) -> String {
+    if depth >= 16 {
+        return tex.to_string();
+    }
     let mut s = tex.to_string();
-    // \frac{a}{b} -> (a)/(b)，循环处理嵌套外层
+    // \frac{a}{b} -> (a)/(b)，循环处理嵌套外层（游标推进，避免无效 \frac 提前终止）
+    let mut from = 0usize;
     for _ in 0..8 {
-        if let Some(pos) = s.find("\\frac") {
+        if let Some(rel) = s[from..].find("\\frac") {
+            let pos = from + rel;
             let rest = &s[pos + 5..];
             if let Some((a, r1)) = take_group(rest) {
                 if let Some((b, r2)) = take_group(r1) {
                     let head = s[..pos].to_string();
-                    s = format!("{head}({})/({}){}", math_pretty(&a), math_pretty(&b), r2);
+                    let mid = format!(
+                        "({})/({})",
+                        math_pretty_depth(&a, depth + 1),
+                        math_pretty_depth(&b, depth + 1)
+                    );
+                    from = head.len() + mid.len();
+                    s = format!("{head}{mid}{r2}");
                     continue;
                 }
+            }
+            from = pos + 5;
+            if from < s.len() {
+                continue;
             }
         }
         break;
     }
+    let mut from = 0usize;
     for _ in 0..8 {
-        if let Some(pos) = s.find("\\sqrt") {
+        if let Some(rel) = s[from..].find("\\sqrt") {
+            let pos = from + rel;
             let rest = &s[pos + 5..];
             if let Some((a, r)) = take_group(rest) {
                 let head = s[..pos].to_string();
-                s = format!("{head}√({}){}", math_pretty(&a), r);
+                let mid = format!("√({})", math_pretty_depth(&a, depth + 1));
+                from = head.len() + mid.len();
+                s = format!("{head}{mid}{r}");
+                continue;
+            }
+            from = pos + 5;
+            if from < s.len() {
                 continue;
             }
         }

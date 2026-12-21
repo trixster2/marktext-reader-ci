@@ -418,14 +418,11 @@ fn blocks_text(blocks: &[Block], indent: usize, depth: usize, ansi: bool, out: &
         match b {
             Block::Heading { level, inlines } => {
                 let t = inlines_plain(inlines);
+                let lvl = (*level).clamp(1, 6) as usize;
                 if ansi {
-                    out.push_str(&format!(
-                        "\n\x1b[1m{} {}\x1b[0m\n",
-                        "#".repeat(*level as usize),
-                        t
-                    ));
+                    let _ = write!(out, "\n\x1b[1m{} {t}\x1b[0m\n", "#".repeat(lvl));
                 } else {
-                    out.push_str(&format!("\n{} {}\n", "#".repeat(*level as usize), t));
+                    let _ = write!(out, "\n{} {t}\n", "#".repeat(lvl));
                 }
             }
             Block::Paragraph(inlines) => {
@@ -470,7 +467,7 @@ fn blocks_text(blocks: &[Block], indent: usize, depth: usize, ansi: bool, out: &
                         None => "",
                     };
                     let marker = if *ordered {
-                        format!("{}. {check}", start + i as u64)
+                        format!("{}. {check}", start.saturating_add(i as u64))
                     } else {
                         format!("- {check}")
                     };

@@ -86,172 +86,10 @@ fn guarded<T>(f: impl FnOnce() -> T) -> Result<T, String> {
 
 // ---------- HTML 净化（原始 HTML 透传的安卓侧防线） ----------
 
-const DROP_WITH_CONTENT: &[&str] = &["script", "iframe", "object", "noscript", "template"];
-const DROP_TAG_ONLY: &[&str] = &[
-    "embed", "form", "base", "meta", "link", "title", "frame", "frameset",
-];
-
+// 复用 reader_core::sanitize 统一防线，修复原版安卓侧手写 sanitizer 的 UTF-8 越界 panic、
+// <scriptx> 绕过、<style> 透传、实体编码 javascript: 绕过以及 O(N^2) to_lowercase 问题。
 fn sanitize_html(html: &str) -> String {
-    // 1) 连内容一起删的危险标签
-    let mut s = html.to_string();
-    for tag in DROP_WITH_CONTENT {
-        loop {
-            let lower = s.to_lowercase();
-            let Some(start) = lower.find(&format!("<{tag}")) else {
-                break;
-            };
-            // 确认是标签名边界（<scriptx 不算）
-            let after = lower[start + tag.len() + 1..].chars().next();
-            if !matches!(
-                after,
-                Some('>') | Some(' ') | Some('\t') | Some('\n') | Some('/') | None
-            ) {
-                break;
-            }
-            let close = format!("</{tag}>");
-            let end = lower[start..]
-                .find(&close)
-                .map(|p| start + p + close.len())
-                .unwrap_or(s.len());
-            s.replace_range(start..end, "");
-        }
-    }
-    // 2) 逐标签清洗属性：去 on* 事件、javascript:/vbscript:/data:text/html URL
-    let bytes: Vec<char> = s.chars().collect();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != '<' {
-            out.push(bytes[i]);
-            i += 1;
-            continue;
-        }
-        // 找标签结束（尊重引号）
-        let mut j = i + 1;
-        let mut quote: Option<char> = None;
-        while j < bytes.len() {
-            match (quote, bytes[j]) {
-                (Some(q), c) if c == q => quote = None,
-                (None, '"' | '\'') => quote = Some(bytes[j]),
-                (None, '>') => break,
-                _ => {}
-            }
-            j += 1;
-        }
-        if j >= bytes.len() {
-            out.push_str(&bytes[i..].iter().collect::<String>());
-            break;
-        }
-        let tag: String = bytes[i + 1..j].iter().collect();
-        out.push_str(&clean_tag(&tag));
-        i = j + 1;
-    }
-    out
-}
-
-fn clean_tag(tag: &str) -> String {
-    let t = tag.trim_start();
-    if t.starts_with('!') {
-        return String::new(); // 注释/doctype 一律去掉
-    }
-    let closing = t.starts_with('/');
-    let body = t.trim_start_matches('/');
-    let name_end = body
-        .find(|c: char| c.is_whitespace() || c == '/')
-        .unwrap_or(body.len());
-    let name = body[..name_end].to_lowercase();
-    if DROP_WITH_CONTENT.contains(&name.as_str()) || DROP_TAG_ONLY.contains(&name.as_str()) {
-        return String::new();
-    }
-    if closing {
-        return format!("</{name}>");
-    }
-    // 解析属性，保留安全者原样
-    let rest = &body[name_end..];
-    let chars: Vec<char> = rest.chars().collect();
-    let mut out = format!("<{name}");
-    let mut i = 0;
-    while i < chars.len() {
-        while i < chars.len() && chars[i].is_whitespace() {
-            i += 1;
-        }
-        if i >= chars.len() || chars[i] == '/' {
-            break;
-        }
-        let a_start = i;
-        while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '=' && chars[i] != '/' {
-            i += 1;
-        }
-        let attr: String = chars[a_start..i].iter().collect();
-        let attr_l = attr.to_lowercase();
-        // 可选 =值
-        let mut k = i;
-        while k < chars.len() && chars[k].is_whitespace() {
-            k += 1;
-        }
-        let mut value: Option<String> = None;
-        let mut a_end = i;
-        if k < chars.len() && chars[k] == '=' {
-            k += 1;
-            while k < chars.len() && chars[k].is_whitespace() {
-                k += 1;
-            }
-            if k < chars.len() && (chars[k] == '"' || chars[k] == '\'') {
-                let q = chars[k];
-                let v_start = k + 1;
-                k += 1;
-                while k < chars.len() && chars[k] != q {
-                    k += 1;
-                }
-                value = Some(chars[v_start..k].iter().collect());
-                a_end = (k + 1).min(chars.len());
-            } else {
-                let v_start = k;
-                while k < chars.len() && !chars[k].is_whitespace() {
-                    k += 1;
-                }
-                value = Some(chars[v_start..k].iter().collect());
-                a_end = k;
-            }
-            i = a_end;
-        }
-        let drop = (attr_l.starts_with("on") && attr_l.len() > 2)
-            || matches!(
-                attr_l.as_str(),
-                "srcdoc" | "formaction" | "xlink:href" | "ping"
-            );
-        if drop {
-            continue;
-        }
-        let is_url = matches!(
-            attr_l.as_str(),
-            "href" | "src" | "action" | "background" | "poster"
-        );
-        if is_url {
-            if let Some(v) = &value {
-                let vl = v.trim().to_lowercase().replace(['\t', '\n', '\r'], "");
-                if vl.starts_with("javascript:")
-                    || vl.starts_with("vbscript:")
-                    || vl.starts_with("data:text/html")
-                {
-                    out.push_str(&format!(" {attr}=\"#\""));
-                    continue;
-                }
-            }
-        }
-        if attr_l == "style" {
-            if let Some(v) = &value {
-                let vl = v.to_lowercase();
-                if vl.contains("javascript:") || vl.contains("expression(") {
-                    continue;
-                }
-            }
-        }
-        out.push(' ');
-        out.push_str(&chars[a_start..a_end].iter().collect::<String>());
-    }
-    out.push('>');
-    out
+    reader_core::sanitize::sanitize_html(html)
 }
 
 // ---------- 主题与页面 ----------
@@ -360,10 +198,13 @@ fn add_line_numbers(html: &str) -> String {
         out.push_str(&rest[..p]);
         out.push_str("<pre class=\"linenums\">");
         out.push_str(&rest[p + 5..code_start]); // <code ...>
-        for line in code.trim_end_matches('\n').split('\n') {
-            out.push_str("<span class=\"cl\">");
-            out.push_str(if line.is_empty() { " " } else { line });
-            out.push_str("</span>");
+        if !code.is_empty() {
+            for line in code.trim_end_matches('\n').split('\n') {
+                let line = line.trim_end_matches('\r');
+                out.push_str("<span class=\"cl\">");
+                out.push_str(if line.is_empty() { " " } else { line });
+                out.push_str("</span>");
+            }
         }
         out.push_str("</code></pre>");
         rest = &rest[code_start + end_rel + "</code></pre>".len()..];
@@ -376,22 +217,22 @@ fn rich_assets(body: &str, t: &Theme) -> String {
     if body.contains("class=\"math\"") {
         s.push_str(
             "<link rel=\"stylesheet\" href=\"katex.min.css\">\
-             <script src=\"katex.min.js\"></script>\
-             <script>document.querySelectorAll('.math').forEach(function(el){\
+             <script defer src=\"katex.min.js\"></script>\
+             <script>document.addEventListener('DOMContentLoaded',function(){document.querySelectorAll('.math').forEach(function(el){\
              var tex=el.textContent.replace(/^\\$\\$?|\\$\\$?$/g,'').trim();\
              try{katex.render(tex,el,{displayMode:el.tagName==='DIV',throwOnError:false});}\
-             catch(e){el.textContent=tex;}});</script>",
+             catch(e){el.textContent=tex;}});});</script>",
         );
     }
     if body.contains("class=\"mermaid\"") {
         let mtheme = if t.dark { "dark" } else { "default" };
         s.push_str(&format!(
-            "<script src=\"mermaid.min.js\"></script>\
-             <script>mermaid.initialize({{startOnLoad:false,securityLevel:'strict',theme:'{mtheme}'}});\
+            "<script defer src=\"mermaid.min.js\"></script>\
+             <script>document.addEventListener('DOMContentLoaded',function(){{mermaid.initialize({{startOnLoad:false,securityLevel:'strict',theme:'{mtheme}'}});\
              document.querySelectorAll('.mermaid').forEach(async function(el,i){{\
              var code=el.textContent.trim();\
              try{{var r=await mermaid.render('mmd'+i,code);el.innerHTML=r.svg;}}\
-             catch(e){{el.textContent=code;}}}});</script>"
+             catch(e){{el.textContent=code;}}}});}});</script>"
         ));
     }
     s
@@ -404,9 +245,11 @@ fn page(title: &str, css: &str, body: &str, extra: &str) -> String {
          <title>{}</title><style>{css}</style></head><body>{body}\
          <script>window.__jump=function(id){{var e=document.getElementById(id);\
          if(e){{e.scrollIntoView({{behavior:'smooth',block:'start'}});\
-         e.style.transition='background .3s';var o=e.style.background;\
+         e.style.transition='background .3s';\
+         if(e._origBg===undefined)e._origBg=e.style.background;\
+         if(e._jt)clearTimeout(e._jt);\
          e.style.background='rgba(255,200,60,.45)';\
-         setTimeout(function(){{e.style.background=o}},1200);}}}};</script>\
+         e._jt=setTimeout(function(){{e.style.background=e._origBg;e._jt=0;}},1200);}}}};</script>\
          {extra}</body></html>",
         esc(title)
     )
@@ -791,8 +634,10 @@ mod tests {
         assert!(!plain.contains("katex.min.js") && !plain.contains("mermaid.min.js"));
         let math = render_page("公式 $x^2$\n", 0, 100, 160, FLAG_RICH);
         assert!(math.contains("katex.min.js") && !math.contains("mermaid.min.js"));
+        assert!(math.contains("defer src=\"katex.min.js\"") && math.contains("DOMContentLoaded"));
         let dia = render_page("```mermaid\ngraph TD\n```\n", 0, 100, 160, FLAG_RICH);
         assert!(dia.contains("mermaid.min.js") && dia.contains("securityLevel:'strict'"));
+        assert!(dia.contains("defer src=\"mermaid.min.js\"") && dia.contains("DOMContentLoaded"));
         let off = render_page("公式 $x^2$\n", 0, 100, 160, 0);
         assert!(!off.contains("katex.min.js"));
     }

@@ -372,11 +372,11 @@ fn blocks_md_depth(blocks: &[Block], out: &mut String, depth: usize) {
                     out.push('#');
                 }
                 out.push(' ');
-                inlines_md(inlines, out);
+                inlines_md_depth(inlines, out, depth + 1);
                 out.push_str("\n\n");
             }
             Block::Paragraph(inlines) => {
-                inlines_md(inlines, out);
+                inlines_md_depth(inlines, out, depth + 1);
                 out.push_str("\n\n");
             }
             Block::CodeBlock { info, code, .. } => fenced_block(info, code, out),
@@ -426,7 +426,7 @@ fn blocks_md_depth(blocks: &[Block], out: &mut String, depth: usize) {
                         None => "",
                     };
                     let marker = if *ordered {
-                        format!("{}. {check}", start + i as u64)
+                        format!("{}. {check}", start.saturating_add(i as u64))
                     } else {
                         format!("- {check}")
                     };
