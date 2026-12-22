@@ -3,6 +3,7 @@
 //! 查找替换、主题、打字机/专注/源码模式、导出 HTML/PDF、偏好设置、
 //! 命令面板、最近文件、文件监听、所见即所得块编辑、中文界面。
 
+mod design;
 mod highlight;
 mod i18n;
 mod pandoc;
@@ -409,7 +410,8 @@ impl App {
     }
 
     fn pal(&self) -> Palette {
-        THEMES[self.theme_idx]
+        // muted/accent 经 WCAG AA 对比度修正（多套移植主题原值仅 ~3:1）
+        design::accessible_palette(THEMES[self.theme_idx])
     }
 
     fn open_file(&mut self, path: PathBuf) {
@@ -884,6 +886,8 @@ fn save_recent(recent: &[PathBuf]) {
 // ---------- 行内渲染 ----------
 struct InlineStyle {
     size: f32,
+    /// 行高倍率（正文用偏好值，标题 1.2）。旧版偏好行高从未作用到文字排版。
+    line_height: f32,
     bold: bool,
     italic: bool,
     color: Color32,
@@ -1041,6 +1045,7 @@ fn append_spell_checked(
 fn copy_style(s: &InlineStyle) -> InlineStyle {
     InlineStyle {
         size: s.size,
+        line_height: s.line_height,
         bold: s.bold,
         italic: s.italic,
         color: s.color,
@@ -1061,6 +1066,7 @@ fn append(job: &mut LayoutJob, text: &str, st: &InlineStyle) {
         0.0,
         TextFormat {
             font_id: FontId::new(st.size, family),
+            line_height: Some(st.size * st.line_height),
             color: st.color,
             italics: st.italic,
             underline: if st.spell_bad {
@@ -1114,6 +1120,7 @@ impl App {
         let fs = self.font_size;
         let base = InlineStyle {
             size: fs,
+            line_height: self.line_height,
             bold: false,
             italic: false,
             color: pal.text,
@@ -1125,19 +1132,13 @@ impl App {
         let mut clicked = false;
         match block {
             Block::Heading { level, inlines } => {
-                let size = fs
-                    * match level {
-                        1 => 1.9,
-                        2 => 1.55,
-                        3 => 1.3,
-                        4 => 1.15,
-                        _ => 1.05,
-                    };
+                let size = design::heading_size(fs, *level);
                 let mut job = LayoutJob::default();
                 inlines_job(
                     inlines,
                     &InlineStyle {
                         size,
+                        line_height: 1.2,
                         bold: true,
                         color: pal.heading,
                         ..copy_style(&base)
@@ -1183,8 +1184,8 @@ impl App {
             Block::CodeBlock { lang, code, .. } => {
                 egui::Frame::NONE
                     .fill(pal.code_bg)
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::same(10))
+                    .corner_radius(design::RADIUS_CARD)
+                    .inner_margin(egui::Margin::same(design::SPACE_M as i8))
                     .show(ui, |ui| {
                         if let Some(l) = lang {
                             ui.label(RichText::new(l).small().color(pal.muted));
@@ -1220,8 +1221,8 @@ impl App {
             Block::MathBlock(m) => {
                 egui::Frame::NONE
                     .fill(pal.code_bg)
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::same(12))
+                    .corner_radius(design::RADIUS_CARD)
+                    .inner_margin(egui::Margin::same(design::SPACE_M as i8))
                     .show(ui, |ui| {
                         ui.label(RichText::new(s.math).small().color(pal.muted));
                         ui.vertical_centered(|ui| {
@@ -1237,8 +1238,8 @@ impl App {
             Block::Diagram { kind, code } => {
                 egui::Frame::NONE
                     .fill(pal.code_bg)
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::same(12))
+                    .corner_radius(design::RADIUS_CARD)
+                    .inner_margin(egui::Margin::same(design::SPACE_M as i8))
                     .show(ui, |ui| {
                         ui.label(
                             RichText::new(format!("{} · {kind}", s.diagram))
@@ -1258,9 +1259,8 @@ impl App {
             }
             Block::BlockQuote(inner) => {
                 ui.horizontal_top(|ui| {
-                    ui.add_space(4.0);
                     let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(3.0, 24.0), egui::Sense::hover());
+                        ui.allocate_exact_size(egui::vec2(4.0, 24.0), egui::Sense::hover());
                     ui.painter().rect_filled(rect, 1.0, pal.accent);
                     ui.vertical(|ui| {
                         for b in inner {
@@ -1278,9 +1278,9 @@ impl App {
                 };
                 egui::Frame::NONE
                     .fill(pal.panel)
-                    .corner_radius(6.0)
+                    .corner_radius(design::RADIUS_CARD)
                     .stroke(egui::Stroke::new(1.0_f32, color))
-                    .inner_margin(egui::Margin::same(10))
+                    .inner_margin(egui::Margin::same(design::SPACE_M as i8))
                     .show(ui, |ui| {
                         ui.label(RichText::new(kind).strong().color(color));
                         for b in children {
@@ -1719,7 +1719,7 @@ impl App {
                 };
                 let resp = ui
                     .horizontal(|ui| {
-                        ui.add_space(depth as f32 * 14.0);
+                        ui.add_space(depth as f32 * design::SPACE_L);
                         ui.selectable_label(
                             false,
                             format!("{} ▣ {}{}", if open { "▾" } else { "▸" }, name, mark),
@@ -1748,7 +1748,7 @@ impl App {
                     .unwrap_or(false);
                 let resp = ui
                     .horizontal(|ui| {
-                        ui.add_space(depth as f32 * 14.0 + 14.0);
+                        ui.add_space(depth as f32 * design::SPACE_L + design::SPACE_L);
                         ui.selectable_label(is_active, format!("▤ {name}"))
                     })
                     .inner;
@@ -1890,20 +1890,8 @@ impl eframe::App for App {
         self.persist_prefs();
         let pal = self.pal();
         let s = strings(self.lang);
-        // 主题
-        let mut visuals = if pal.dark {
-            egui::Visuals::dark()
-        } else {
-            egui::Visuals::light()
-        };
-        visuals.panel_fill = pal.panel;
-        visuals.window_fill = pal.bg;
-        visuals.extreme_bg_color = pal.code_bg;
-        visuals.override_text_color = Some(pal.text);
-        visuals.hyperlink_color = pal.accent;
-        visuals.selection.bg_fill = pal.selection;
-        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, pal.border);
-        ctx.set_visuals(visuals);
+        // 主题 + Fluent 2 设计 token（间距/字阶/控件/状态，见 design.rs）
+        design::apply(ctx, pal);
         ctx.set_pixels_per_point(1.0);
 
         // 退出保护：有 dirty 标签时拦截窗口关闭，弹保存/不保存/取消（BUG05）
@@ -1972,281 +1960,286 @@ impl eframe::App for App {
         }
 
         // 顶栏菜单
-        egui::TopBottomPanel::top("menu").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.menu_button(s.file, |ui| {
-                    if ui.button(s.new_tab).clicked() {
-                        self.tabs.push(Tab::new(None, String::new()));
-                        self.active = self.tabs.len() - 1;
-                        ui.close();
-                    }
-                    if ui.button(s.open_file).clicked() {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .add_filter("Markdown", &["md", "markdown", "txt"])
-                            .pick_file()
-                        {
-                            self.open_file(p);
+        egui::TopBottomPanel::top("menu")
+            .frame(panel_frame(pal, 12, 4))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.menu_button(s.file, |ui| {
+                        if ui.button(s.new_tab).clicked() {
+                            self.tabs.push(Tab::new(None, String::new()));
+                            self.active = self.tabs.len() - 1;
+                            ui.close();
                         }
-                        ui.close();
-                    }
-                    if ui.button(s.open_folder).clicked() {
-                        if let Some(p) = rfd::FileDialog::new().pick_folder() {
-                            self.open_folder(p);
+                        if ui.button(s.open_file).clicked() {
+                            if let Some(p) = rfd::FileDialog::new()
+                                .add_filter("Markdown", &["md", "markdown", "txt"])
+                                .pick_file()
+                            {
+                                self.open_file(p);
+                            }
+                            ui.close();
                         }
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button(s.save).clicked() {
-                        self.save_active();
-                        ui.close();
-                    }
-                    if ui.button(s.save_as).clicked() {
-                        // 先选路径、成功才换 path；取消不丢原路径（BUG04）
-                        self.save_as_active();
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button(s.export_html).clicked() {
-                        self.export(false);
-                        ui.close();
-                    }
-                    if ui.button(s.export_pdf).clicked() {
-                        self.export(true);
-                        ui.close();
-                    }
-                    if self.show_pandoc {
-                        ui.menu_button(s.pandoc_convert, |ui| match self.pandoc_info() {
-                            Some((_, version)) => {
-                                ui.label(RichText::new(version).small().color(pal.muted));
-                                ui.separator();
-                                for f in pandoc::FORMATS {
-                                    if ui.button(f.label).clicked() {
-                                        self.export_pandoc(f);
+                        if ui.button(s.open_folder).clicked() {
+                            if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                                self.open_folder(p);
+                            }
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button(s.save).clicked() {
+                            self.save_active();
+                            ui.close();
+                        }
+                        if ui.button(s.save_as).clicked() {
+                            // 先选路径、成功才换 path；取消不丢原路径（BUG04）
+                            self.save_as_active();
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button(s.export_html).clicked() {
+                            self.export(false);
+                            ui.close();
+                        }
+                        if ui.button(s.export_pdf).clicked() {
+                            self.export(true);
+                            ui.close();
+                        }
+                        if self.show_pandoc {
+                            ui.menu_button(s.pandoc_convert, |ui| match self.pandoc_info() {
+                                Some((_, version)) => {
+                                    ui.label(RichText::new(version).small().color(pal.muted));
+                                    ui.separator();
+                                    for f in pandoc::FORMATS {
+                                        if ui.button(f.label).clicked() {
+                                            self.export_pandoc(f);
+                                            ui.close();
+                                        }
+                                    }
+                                }
+                                None => {
+                                    ui.label(s.pandoc_not_found);
+                                    if ui.button(s.preferences).clicked() {
+                                        self.show_settings = true;
                                         ui.close();
                                     }
                                 }
-                            }
-                            None => {
-                                ui.label(s.pandoc_not_found);
-                                if ui.button(s.preferences).clicked() {
-                                    self.show_settings = true;
-                                    ui.close();
-                                }
-                            }
-                        });
-                    }
-                    if ui.button("WebView 真渲染编辑（KaTeX/Mermaid）").clicked() {
-                        let tab = &self.tabs[self.active];
-                        let title = tab.doc.title().unwrap_or_else(|| "untitled".into());
-                        match web::open_editor(&tab.doc, &title) {
-                            Ok(p) => self.status = format!("WebView 页面 {}", p.display()),
-                            Err(e) => self.status = format!("{e}"),
+                            });
                         }
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button(s.preferences).clicked() {
-                        self.show_settings = true;
-                        ui.close();
-                    }
-                    if !self.recent.is_empty() {
+                        if ui.button("WebView 真渲染编辑（KaTeX/Mermaid）").clicked() {
+                            let tab = &self.tabs[self.active];
+                            let title = tab.doc.title().unwrap_or_else(|| "untitled".into());
+                            match web::open_editor(&tab.doc, &title) {
+                                Ok(p) => self.status = format!("WebView 页面 {}", p.display()),
+                                Err(e) => self.status = format!("{e}"),
+                            }
+                            ui.close();
+                        }
                         ui.separator();
-                        ui.label(s.recent);
-                        for p in self.recent.clone() {
-                            if ui
-                                .button(
-                                    p.file_name()
-                                        .map(|n| n.to_string_lossy().into_owned())
-                                        .unwrap_or_default(),
-                                )
-                                .clicked()
-                            {
-                                self.open_file(p);
-                                ui.close();
-                            }
+                        if ui.button(s.preferences).clicked() {
+                            self.show_settings = true;
+                            ui.close();
                         }
-                    }
-                });
-                ui.menu_button(s.edit, |ui| {
-                    if ui.button(s.undo).clicked() {
-                        self.undo_active();
-                        ui.close();
-                    }
-                    if ui.button(s.redo).clicked() {
-                        self.redo_active();
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button(s.spell_panel).clicked() {
-                        self.show_spell_panel = true;
-                        ui.close();
-                    }
-                    if ui.button(s.find).clicked() {
-                        self.show_find = true;
-                        ui.close();
-                    }
-                    if ui.button(s.find_in_folder).clicked() {
-                        self.show_sidebar = true;
-                        self.side_tab = SideTab::Search;
-                        ui.close();
-                    }
-                });
-                ui.menu_button(s.format, |ui| {
-                    if ui.button(s.bold).clicked() {
-                        self.wrap_selection("**", "**");
-                        ui.close();
-                    }
-                    if ui.button(s.italic).clicked() {
-                        self.wrap_selection("*", "*");
-                        ui.close();
-                    }
-                    if ui.button(s.strike).clicked() {
-                        self.wrap_selection("~~", "~~");
-                        ui.close();
-                    }
-                    if ui.button(s.inline_code).clicked() {
-                        self.wrap_selection("`", "`");
-                        ui.close();
-                    }
-                    if ui.button(s.heading).clicked() {
-                        self.wrap_selection("## ", "");
-                        ui.close();
-                    }
-                    if ui.button(s.quote).clicked() {
-                        self.wrap_selection("> ", "");
-                        ui.close();
-                    }
-                });
-                ui.menu_button(s.view, |ui| {
-                    ui.checkbox(&mut self.show_sidebar, s.sidebar);
-                    let mut src = self.mode == Mode::Source;
-                    if ui.checkbox(&mut src, s.source_mode).changed() {
-                        self.mode = if src { Mode::Source } else { Mode::Wysiwyg };
-                    }
-                    ui.checkbox(&mut self.typewriter, s.typewriter);
-                    ui.checkbox(&mut self.focus_mode, s.focus);
-                    if ui.button(s.zoom_in).clicked() {
-                        self.font_size = (self.font_size + 1.0).min(28.0);
-                    }
-                    if ui.button(s.zoom_out).clicked() {
-                        self.font_size = (self.font_size - 1.0).max(11.0);
-                    }
-                });
-                ui.menu_button(s.theme, |ui| {
-                    ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
-                        for dark in [false, true] {
-                            ui.label(
-                                RichText::new(if dark { s.dark } else { s.light })
-                                    .small()
-                                    .color(pal.muted),
-                            );
-                            for (i, t) in THEMES.iter().enumerate().filter(|(_, t)| t.dark == dark)
-                            {
-                                if ui.selectable_label(self.theme_idx == i, t.name).clicked() {
-                                    self.theme_idx = i;
-                                    self.follow_system_theme = false;
-                                    if dark {
-                                        self.dark_theme_idx = i;
-                                    } else {
-                                        self.light_theme_idx = i;
-                                    }
+                        if !self.recent.is_empty() {
+                            ui.separator();
+                            ui.label(s.recent);
+                            for p in self.recent.clone() {
+                                if ui
+                                    .button(
+                                        p.file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_default(),
+                                    )
+                                    .clicked()
+                                {
+                                    self.open_file(p);
                                     ui.close();
                                 }
                             }
                         }
                     });
+                    ui.menu_button(s.edit, |ui| {
+                        if ui.button(s.undo).clicked() {
+                            self.undo_active();
+                            ui.close();
+                        }
+                        if ui.button(s.redo).clicked() {
+                            self.redo_active();
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button(s.spell_panel).clicked() {
+                            self.show_spell_panel = true;
+                            ui.close();
+                        }
+                        if ui.button(s.find).clicked() {
+                            self.show_find = true;
+                            ui.close();
+                        }
+                        if ui.button(s.find_in_folder).clicked() {
+                            self.show_sidebar = true;
+                            self.side_tab = SideTab::Search;
+                            ui.close();
+                        }
+                    });
+                    ui.menu_button(s.format, |ui| {
+                        if ui.button(s.bold).clicked() {
+                            self.wrap_selection("**", "**");
+                            ui.close();
+                        }
+                        if ui.button(s.italic).clicked() {
+                            self.wrap_selection("*", "*");
+                            ui.close();
+                        }
+                        if ui.button(s.strike).clicked() {
+                            self.wrap_selection("~~", "~~");
+                            ui.close();
+                        }
+                        if ui.button(s.inline_code).clicked() {
+                            self.wrap_selection("`", "`");
+                            ui.close();
+                        }
+                        if ui.button(s.heading).clicked() {
+                            self.wrap_selection("## ", "");
+                            ui.close();
+                        }
+                        if ui.button(s.quote).clicked() {
+                            self.wrap_selection("> ", "");
+                            ui.close();
+                        }
+                    });
+                    ui.menu_button(s.view, |ui| {
+                        ui.checkbox(&mut self.show_sidebar, s.sidebar);
+                        let mut src = self.mode == Mode::Source;
+                        if ui.checkbox(&mut src, s.source_mode).changed() {
+                            self.mode = if src { Mode::Source } else { Mode::Wysiwyg };
+                        }
+                        ui.checkbox(&mut self.typewriter, s.typewriter);
+                        ui.checkbox(&mut self.focus_mode, s.focus);
+                        if ui.button(s.zoom_in).clicked() {
+                            self.font_size = (self.font_size + 1.0).min(28.0);
+                        }
+                        if ui.button(s.zoom_out).clicked() {
+                            self.font_size = (self.font_size - 1.0).max(11.0);
+                        }
+                    });
+                    ui.menu_button(s.theme, |ui| {
+                        ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
+                            for dark in [false, true] {
+                                ui.label(
+                                    RichText::new(if dark { s.dark } else { s.light })
+                                        .small()
+                                        .color(pal.muted),
+                                );
+                                for (i, t) in
+                                    THEMES.iter().enumerate().filter(|(_, t)| t.dark == dark)
+                                {
+                                    if ui.selectable_label(self.theme_idx == i, t.name).clicked() {
+                                        self.theme_idx = i;
+                                        self.follow_system_theme = false;
+                                        if dark {
+                                            self.dark_theme_idx = i;
+                                        } else {
+                                            self.light_theme_idx = i;
+                                        }
+                                        ui.close();
+                                    }
+                                }
+                            }
+                        });
+                    });
+                    ui.separator();
+                    ui.label(RichText::new("MarkText Reader").strong().color(pal.accent));
+                    if !self.status.is_empty() {
+                        ui.label(RichText::new(&self.status).small().color(pal.muted));
+                    }
                 });
-                ui.separator();
-                ui.label(RichText::new("MarkText Reader").strong().color(pal.accent));
-                if !self.status.is_empty() {
-                    ui.label(RichText::new(&self.status).small().color(pal.muted));
-                }
-            });
-            // 标签栏
-            ui.horizontal(|ui| {
-                let mut close: Option<usize> = None;
-                for i in 0..self.tabs.len() {
-                    let title = self.tabs[i].title(s.untitled);
-                    let label = if self.tabs[i].dirty {
-                        format!("● {title}")
-                    } else {
-                        title
-                    };
-                    if ui.selectable_label(self.active == i, label).clicked() {
-                        self.active = i;
-                        self.editing_block = None;
+                // 标签栏
+                ui.horizontal(|ui| {
+                    let mut close: Option<usize> = None;
+                    for i in 0..self.tabs.len() {
+                        let title = self.tabs[i].title(s.untitled);
+                        let label = if self.tabs[i].dirty {
+                            format!("● {title}")
+                        } else {
+                            title
+                        };
+                        if ui.selectable_label(self.active == i, label).clicked() {
+                            self.active = i;
+                            self.editing_block = None;
+                        }
+                        if ui.small_button("✕").on_hover_text(s.close_tab).clicked() {
+                            close = Some(i);
+                        }
                     }
-                    if ui.small_button("✕").on_hover_text(s.close_tab).clicked() {
-                        close = Some(i);
+                    if ui.small_button("+").clicked() {
+                        self.tabs.push(Tab::new(None, String::new()));
+                        self.active = self.tabs.len() - 1;
                     }
-                }
-                if ui.small_button("+").clicked() {
-                    self.tabs.push(Tab::new(None, String::new()));
-                    self.active = self.tabs.len() - 1;
-                }
-                if let Some(i) = close {
-                    // dirty 标签先确认保存/不保存/取消，不直接丢弃（BUG05）
-                    self.request_close(i);
-                }
+                    if let Some(i) = close {
+                        // dirty 标签先确认保存/不保存/取消，不直接丢弃（BUG05）
+                        self.request_close(i);
+                    }
+                });
             });
-        });
 
         // 状态栏：字数统计（原版 menu.counter）
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            let tab = &self.tabs[self.active];
-            ui.horizontal(|ui| {
-                ui.label(format!("{} {}", s.words, tab.doc.word_count()));
-                ui.separator();
-                ui.label(format!(
-                    "{} {}",
-                    s.characters,
-                    tab.source.chars().filter(|c| !c.is_whitespace()).count()
-                ));
-                ui.separator();
-                ui.label(format!("{} {}", s.paragraphs, tab.doc.blocks.len()));
-                ui.separator();
-                ui.label(if self.mode == Mode::Source {
-                    s.source_mode
-                } else {
-                    s.reading
+        egui::TopBottomPanel::bottom("status")
+            .frame(panel_frame(pal, 12, 4))
+            .show(ctx, |ui| {
+                let tab = &self.tabs[self.active];
+                ui.horizontal(|ui| {
+                    ui.label(format!("{} {}", s.words, tab.doc.word_count()));
+                    ui.separator();
+                    ui.label(format!(
+                        "{} {}",
+                        s.characters,
+                        tab.source.chars().filter(|c| !c.is_whitespace()).count()
+                    ));
+                    ui.separator();
+                    ui.label(format!("{} {}", s.paragraphs, tab.doc.blocks.len()));
+                    ui.separator();
+                    ui.label(if self.mode == Mode::Source {
+                        s.source_mode
+                    } else {
+                        s.reading
+                    });
+                    if self.spell_enabled {
+                        let hash = source_hash(&tab.source);
+                        if self.spell_cache.as_ref().map(|(h, _)| *h) != Some(hash) {
+                            let found = self.spell.check_text(&tab.source);
+                            self.spell_cache = Some((hash, found));
+                        }
+                        let bad: usize = self
+                            .spell_cache
+                            .as_ref()
+                            .unwrap()
+                            .1
+                            .iter()
+                            .map(|(_, n)| n)
+                            .sum();
+                        ui.separator();
+                        let label = format!("{}: {bad}", s.spell_panel);
+                        if ui
+                            .selectable_label(
+                                false,
+                                RichText::new(label).color(if bad > 0 {
+                                    rgb(220, 50, 50)
+                                } else {
+                                    pal.muted
+                                }),
+                            )
+                            .clicked()
+                        {
+                            self.show_spell_panel = true;
+                        }
+                    }
+                    ui.label(RichText::new(s.click_to_edit).small().color(pal.muted));
+                    if let Some(p) = &tab.path {
+                        ui.separator();
+                        ui.label(RichText::new(p.to_string_lossy()).small().color(pal.muted));
+                    }
                 });
-                if self.spell_enabled {
-                    let hash = source_hash(&tab.source);
-                    if self.spell_cache.as_ref().map(|(h, _)| *h) != Some(hash) {
-                        let found = self.spell.check_text(&tab.source);
-                        self.spell_cache = Some((hash, found));
-                    }
-                    let bad: usize = self
-                        .spell_cache
-                        .as_ref()
-                        .unwrap()
-                        .1
-                        .iter()
-                        .map(|(_, n)| n)
-                        .sum();
-                    ui.separator();
-                    let label = format!("{}: {bad}", s.spell_panel);
-                    if ui
-                        .selectable_label(
-                            false,
-                            RichText::new(label).color(if bad > 0 {
-                                rgb(220, 50, 50)
-                            } else {
-                                pal.muted
-                            }),
-                        )
-                        .clicked()
-                    {
-                        self.show_spell_panel = true;
-                    }
-                }
-                ui.label(RichText::new(s.click_to_edit).small().color(pal.muted));
-                if let Some(p) = &tab.path {
-                    ui.separator();
-                    ui.label(RichText::new(p.to_string_lossy()).small().color(pal.muted));
-                }
             });
-        });
 
         // 磁盘变更提示
         if self.tabs[self.active].changed_on_disk {
@@ -2673,7 +2666,10 @@ impl eframe::App for App {
         // 侧栏
         if self.show_sidebar && !self.focus_mode {
             egui::SidePanel::left("sidebar")
-                .default_width(260.0)
+                .default_width(264.0)
+                .min_width(200.0)
+                .max_width(400.0)
+                .frame(panel_frame(pal, 12, 12))
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         if ui
@@ -2776,7 +2772,8 @@ impl eframe::App for App {
                             }
                             ScrollArea::vertical().show(ui, |ui| {
                                 for entry in &toc {
-                                    let indent = (entry.level.saturating_sub(1)) as f32 * 14.0;
+                                    let indent =
+                                        (entry.level.saturating_sub(1)) as f32 * design::SPACE_L;
                                     let resp = ui
                                         .horizontal(|ui| {
                                             ui.add_space(indent);
@@ -2796,190 +2793,215 @@ impl eframe::App for App {
 
         // 查找替换条（普通/正则，区分大小写，全词；正则替换支持 $1 捕获组）
         if self.show_find {
-            egui::TopBottomPanel::top("findbar").show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(s.find);
-                    ui.add(egui::TextEdit::singleline(&mut self.find_text).hint_text(s.search_ph));
-                    ui.label(s.replace);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.replace_text).hint_text(s.replace_ph),
-                    );
-                    ui.checkbox(&mut self.case_sensitive, s.case_sensitive);
-                    ui.checkbox(&mut self.search_whole_word, s.whole_word);
-                    ui.checkbox(&mut self.search_regex, s.regex);
-                    let opts = self.search_options();
-                    match search::count(&self.tabs[self.active].source, &self.find_text, opts) {
-                        Ok(count) => {
-                            ui.label(format!("{count}"));
-                        }
-                        Err(e) => {
-                            ui.label(
-                                RichText::new(format!("⚠ {}", e.lines().next().unwrap_or("")))
-                                    .small()
-                                    .color(rgb(220, 50, 50)),
-                            );
-                        }
-                    }
-                    if ui.button(s.replace_one).clicked() && !self.find_text.is_empty() {
-                        let tab = &mut self.tabs[self.active];
-                        match search::replace_first(
-                            &tab.source,
-                            &self.find_text,
-                            &self.replace_text,
-                            opts,
-                        ) {
-                            Ok((src, n)) if n > 0 => tab.set_source(src, true),
-                            Ok(_) => {}
-                            Err(e) => self.status = e.lines().next().unwrap_or("").to_string(),
-                        }
-                    }
-                    if ui.button(s.replace_all).clicked() && !self.find_text.is_empty() {
-                        let tab = &mut self.tabs[self.active];
-                        match search::replace_all(
-                            &tab.source,
-                            &self.find_text,
-                            &self.replace_text,
-                            opts,
-                        ) {
-                            Ok((src, n)) if n > 0 => {
-                                tab.set_source(src, true);
-                                self.status = format!("{n}");
+            egui::TopBottomPanel::top("findbar")
+                .frame(panel_frame(pal, 12, 4))
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(s.find);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.find_text).hint_text(s.search_ph),
+                        );
+                        ui.label(s.replace);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.replace_text)
+                                .hint_text(s.replace_ph),
+                        );
+                        ui.checkbox(&mut self.case_sensitive, s.case_sensitive);
+                        ui.checkbox(&mut self.search_whole_word, s.whole_word);
+                        ui.checkbox(&mut self.search_regex, s.regex);
+                        let opts = self.search_options();
+                        match search::count(&self.tabs[self.active].source, &self.find_text, opts) {
+                            Ok(count) => {
+                                ui.label(format!("{count}"));
                             }
-                            Ok(_) => {}
-                            Err(e) => self.status = e.lines().next().unwrap_or("").to_string(),
+                            Err(e) => {
+                                ui.label(
+                                    RichText::new(format!("⚠ {}", e.lines().next().unwrap_or("")))
+                                        .small()
+                                        .color(rgb(220, 50, 50)),
+                                );
+                            }
                         }
-                    }
-                    if self.search_regex {
-                        ui.label(RichText::new("$1").small().color(pal.muted));
-                    }
-                    if ui.button("✕").clicked() {
-                        self.show_find = false;
-                    }
+                        if ui.button(s.replace_one).clicked() && !self.find_text.is_empty() {
+                            let tab = &mut self.tabs[self.active];
+                            match search::replace_first(
+                                &tab.source,
+                                &self.find_text,
+                                &self.replace_text,
+                                opts,
+                            ) {
+                                Ok((src, n)) if n > 0 => tab.set_source(src, true),
+                                Ok(_) => {}
+                                Err(e) => self.status = e.lines().next().unwrap_or("").to_string(),
+                            }
+                        }
+                        if ui.button(s.replace_all).clicked() && !self.find_text.is_empty() {
+                            let tab = &mut self.tabs[self.active];
+                            match search::replace_all(
+                                &tab.source,
+                                &self.find_text,
+                                &self.replace_text,
+                                opts,
+                            ) {
+                                Ok((src, n)) if n > 0 => {
+                                    tab.set_source(src, true);
+                                    self.status = format!("{n}");
+                                }
+                                Ok(_) => {}
+                                Err(e) => self.status = e.lines().next().unwrap_or("").to_string(),
+                            }
+                        }
+                        if self.search_regex {
+                            ui.label(RichText::new("$1").small().color(pal.muted));
+                        }
+                        if ui.button("✕").clicked() {
+                            self.show_find = false;
+                        }
+                    });
                 });
-            });
         }
 
         // 主区
-        egui::CentralPanel::default().show(ctx, |ui| {
-            let base_dir = self.tabs[self.active]
-                .path
-                .as_ref()
-                .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-            if self.mode == Mode::Source {
-                // 源码模式（原版 CodeMirror 对应物）：等宽编辑 + 行号
-                let mut src = self.tabs[self.active].source.clone();
-                ScrollArea::vertical().show(ui, |ui| {
-                    ui.horizontal_top(|ui| {
-                        if self.show_line_numbers {
-                            let nums: String = (1..=src.lines().count().max(1))
-                                .map(|n| n.to_string())
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            ui.label(
-                                RichText::new(nums)
-                                    .monospace()
-                                    .size(self.font_size * 0.9)
-                                    .color(pal.muted),
-                            );
-                        }
-                        let resp = ui.add(
-                            egui::TextEdit::multiline(&mut src)
-                                .font(FontId::new(self.font_size * 0.95, FontFamily::Monospace))
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(40),
-                        );
-                        if resp.changed() {
-                            self.tabs[self.active].set_source(src, false);
-                        }
-                    });
-                });
-                return;
-            }
-            // 所见即所得：渲染块，点击块进入块编辑；专注模式只亮当前块；
-            // 打字机模式给上下留白让当前块居中。
-            let blocks = self.tabs[self.active].doc.blocks.clone();
-            let scroll_target = self.tabs[self.active].scroll_to_block.take();
-            let editing = self.editing_block;
-            ScrollArea::vertical().show(ui, |ui| {
-                let avail = ui.available_width();
-                let content_w = avail.min(self.max_width);
-                let pad = ((avail - content_w) / 2.0).max(0.0);
-                if self.typewriter {
-                    ui.add_space(ui.available_height() * 0.35);
-                }
-                ui.horizontal(|ui| {
-                    ui.add_space(pad);
-                    ui.vertical(|ui| {
-                        ui.set_width(content_w);
-                        for (i, block) in blocks.iter().enumerate() {
-                            if Some(i) == scroll_target {
-                                ui.scroll_to_cursor(Some(egui::Align::TOP));
-                            }
-                            if editing == Some(i) {
-                                ui.label(RichText::new(s.editing_block).small().color(pal.accent));
-                                ui.add(
-                                    egui::TextEdit::multiline(&mut self.block_edit_text)
-                                        .font(FontId::new(
-                                            self.font_size * 0.95,
-                                            FontFamily::Monospace,
-                                        ))
-                                        .desired_width(f32::INFINITY),
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(pal.bg))
+            .show(ctx, |ui| {
+                let base_dir = self.tabs[self.active]
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+                if self.mode == Mode::Source {
+                    // 源码模式（原版 CodeMirror 对应物）：等宽编辑 + 行号
+                    let mut src = self.tabs[self.active].source.clone();
+                    ScrollArea::vertical().show(ui, |ui| {
+                        ui.horizontal_top(|ui| {
+                            if self.show_line_numbers {
+                                let nums: String = (1..=src.lines().count().max(1))
+                                    .map(|n| n.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                ui.label(
+                                    RichText::new(nums)
+                                        .monospace()
+                                        .size(self.font_size * 0.9)
+                                        .color(pal.muted),
                                 );
-                                ui.horizontal(|ui| {
-                                    if ui.button(s.apply).clicked() {
-                                        self.apply_block_edit();
-                                    }
-                                    if ui.button(s.cancel).clicked() {
-                                        self.editing_block = None;
-                                    }
-                                });
-                            } else {
-                                let dim = self.focus_mode && editing.is_some();
-                                if dim {
-                                    ui.set_opacity(0.35);
-                                }
-                                let clicked = self.render_block(ui, block, base_dir.as_deref());
-                                if dim {
-                                    ui.set_opacity(1.0);
-                                }
-                                if clicked {
-                                    let single = Document {
-                                        blocks: vec![block.clone()],
-                                        front_matter: None,
-                                        footnotes: vec![],
-                                    };
-                                    self.block_edit_text =
-                                        trim_trailing_newlines(&single.to_markdown()).to_string();
-                                    self.editing_block = Some(i);
-                                }
                             }
-                            ui.add_space(self.font_size * (self.line_height - 1.0) * 0.6);
-                        }
-                        // 脚注区
-                        let footnotes = self.tabs[self.active].doc.footnotes.clone();
-                        if !footnotes.is_empty() {
-                            ui.separator();
-                            for f in &footnotes {
-                                ui.horizontal_top(|ui| {
+                            let resp = ui.add(
+                                egui::TextEdit::multiline(&mut src)
+                                    .font(FontId::new(self.font_size * 0.95, FontFamily::Monospace))
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(40),
+                            );
+                            if resp.changed() {
+                                self.tabs[self.active].set_source(src, false);
+                            }
+                        });
+                    });
+                    return;
+                }
+                // 所见即所得：渲染块，点击块进入块编辑；专注模式只亮当前块；
+                // 打字机模式给上下留白让当前块居中。
+                let blocks = self.tabs[self.active].doc.blocks.clone();
+                let scroll_target = self.tabs[self.active].scroll_to_block.take();
+                let editing = self.editing_block;
+                ScrollArea::vertical().show(ui, |ui| {
+                    let avail = ui.available_width();
+                    // 页面边距下限 24（Fluent XXL）：窄窗口正文不贴边
+                    let content_w = (avail - design::SPACE_XXL * 2.0)
+                        .max(200.0)
+                        .min(self.max_width);
+                    let pad = ((avail - content_w) / 2.0).max(design::SPACE_XXL);
+                    if self.typewriter {
+                        ui.add_space(ui.available_height() * 0.35);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad);
+                        ui.vertical(|ui| {
+                            ui.set_width(content_w);
+                            for (i, block) in blocks.iter().enumerate() {
+                                let (is_heading, level) = match block {
+                                    Block::Heading { level, .. } => (true, *level),
+                                    _ => (false, 0),
+                                };
+                                ui.add_space(design::block_top_gap(is_heading, level, i == 0));
+                                if Some(i) == scroll_target {
+                                    ui.scroll_to_cursor(Some(egui::Align::TOP));
+                                }
+                                if editing == Some(i) {
                                     ui.label(
-                                        RichText::new(format!("[{}]", f.id)).color(pal.accent),
+                                        RichText::new(s.editing_block).small().color(pal.accent),
                                     );
-                                    ui.vertical(|ui| {
-                                        for b in &f.children {
-                                            self.render_block(ui, b, base_dir.as_deref());
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut self.block_edit_text)
+                                            .font(FontId::new(
+                                                self.font_size * 0.95,
+                                                FontFamily::Monospace,
+                                            ))
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        if ui.button(s.apply).clicked() {
+                                            self.apply_block_edit();
+                                        }
+                                        if ui.button(s.cancel).clicked() {
+                                            self.editing_block = None;
                                         }
                                     });
-                                });
+                                } else {
+                                    let dim = self.focus_mode && editing.is_some();
+                                    if dim {
+                                        ui.set_opacity(0.35);
+                                    }
+                                    let clicked = self.render_block(ui, block, base_dir.as_deref());
+                                    if dim {
+                                        ui.set_opacity(1.0);
+                                    }
+                                    if clicked {
+                                        let single = Document {
+                                            blocks: vec![block.clone()],
+                                            front_matter: None,
+                                            footnotes: vec![],
+                                        };
+                                        self.block_edit_text =
+                                            trim_trailing_newlines(&single.to_markdown())
+                                                .to_string();
+                                        self.editing_block = Some(i);
+                                    }
+                                }
+                                ui.add_space(design::block_bottom_gap(is_heading, self.font_size));
                             }
-                        }
-                        if self.typewriter {
-                            ui.add_space(400.0);
-                        }
+                            // 脚注区
+                            let footnotes = self.tabs[self.active].doc.footnotes.clone();
+                            if !footnotes.is_empty() {
+                                ui.separator();
+                                for f in &footnotes {
+                                    ui.horizontal_top(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("[{}]", f.id)).color(pal.accent),
+                                        );
+                                        ui.vertical(|ui| {
+                                            for b in &f.children {
+                                                self.render_block(ui, b, base_dir.as_deref());
+                                            }
+                                        });
+                                    });
+                                }
+                            }
+                            if self.typewriter {
+                                ui.add_space(400.0);
+                            }
+                        });
                     });
                 });
             });
-        });
     }
+}
+
+/// 面板 Frame：底色 panel + Fluent 内边距（水平/垂直，4px 阶梯）。
+fn panel_frame(pal: Palette, h: i8, v: i8) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(pal.panel)
+        .inner_margin(egui::Margin::symmetric(h, v))
 }
 
 fn source_hash(src: &str) -> u64 {

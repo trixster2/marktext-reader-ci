@@ -77,16 +77,24 @@ const PAGE: &str = r#"<!DOCTYPE html>
 <link rel="stylesheet" href="assets/katex.min.css">
 <style>
 body{font-family:-apple-system,"Noto Sans CJK SC","Microsoft YaHei",sans-serif;margin:0;color:#24292f;background:#fff}
-#bar{position:sticky;top:0;background:#f6f8fa;border-bottom:1px solid #d0d7de;padding:8px 16px;display:flex;gap:6px;align-items:center;z-index:10}
-#bar button{padding:4px 10px;border:1px solid #d0d7de;border-radius:6px;background:#fff;cursor:pointer}
-#bar .hint{color:#656d76;font-size:13px;margin-left:auto}
-article{max-width:820px;margin:0 auto;padding:24px 32px 80px;line-height:1.7;outline:none}
+#bar{position:sticky;top:0;background:#f6f8fa;border-bottom:1px solid #d0d7de;padding:4px 12px;display:flex;gap:8px;align-items:center;z-index:10}
+#bar button{min-height:32px;padding:6px 12px;border:1px solid #d0d7de;border-radius:4px;background:#fff;cursor:pointer;font-size:14px}
+#bar button:hover{border-color:#0969da;background:#eef4fb}
+#bar button:focus-visible{outline:2px solid #0969da;outline-offset:1px}
+#bar .hint{color:#57606a;font-size:12px;margin-left:auto}
+article{max-width:760px;margin:0 auto;padding:32px 24px 80px;line-height:1.65;font-size:16px;outline:none}
+article p{margin:0 0 12px}
+article h1{font-size:30px;line-height:1.2;margin:32px 0 8px}
+article h2{font-size:24px;line-height:1.2;margin:24px 0 8px}
+article h3{font-size:20px;line-height:1.25;margin:20px 0 8px}
+article h4{font-size:18px;line-height:1.3;margin:16px 0 8px}
+article li{margin:4px 0}
 article:focus{outline:none}
-pre{background:#f6f8fa;padding:12px;border-radius:6px;overflow:auto}
-code{background:#eff1f3;padding:2px 5px;border-radius:4px}
+pre{background:#f6f8fa;padding:12px 16px;border-radius:8px;overflow:auto;line-height:1.5}
+code{background:#eff1f3;padding:2px 4px;border-radius:4px}
 pre code{background:none;padding:0}
-table{border-collapse:collapse}th,td{border:1px solid #d0d7de;padding:6px 12px}
-blockquote{border-left:4px solid #d0d7de;margin:0;padding-left:16px;color:#656d76}
+table{border-collapse:collapse}th,td{border:1px solid #d0d7de;padding:8px 12px}
+blockquote{border-left:4px solid #d0d7de;margin:0 0 12px;padding-left:16px;color:#57606a}
 .math,.mermaid,.plantuml,.vega-lite,.flowchart,.sequence{cursor:pointer}
 div.math{overflow-x:auto;padding:4px 0}
 .mermaid,.plantuml{text-align:center;overflow-x:auto}
@@ -95,13 +103,13 @@ div.math{overflow-x:auto;padding:4px 0}
 div.math .math-error{display:block;padding:8px 12px;white-space:pre-wrap}
 .math-empty,.diagram-empty{color:#656d76;font-style:italic;text-align:center}
 .diagram-card{border:1px solid #d0d7de;border-radius:8px;padding:12px 16px;margin:12px 0;text-align:left;background:#f6f8fa}
-.diagram-card .diagram-head{font-weight:600;margin-bottom:6px}
-.diagram-card .diagram-note{color:#656d76;font-size:13px;margin:6px 0}
+.diagram-card .diagram-head{font-weight:600;margin-bottom:8px}
+.diagram-card .diagram-note{color:#57606a;font-size:12px;margin:8px 0}
 .diagram-card pre{margin:8px 0;background:#fff;border:1px solid #d0d7de;cursor:text}
 .diagram-error{color:#cf222e;white-space:pre-wrap;font-size:14px}
-.diagram-tools{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;justify-content:center}
+.diagram-tools{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;justify-content:center}
 .diagram-card .diagram-tools{justify-content:flex-start}
-.diagram-tools button{padding:3px 10px;border:1px solid #d0d7de;border-radius:6px;background:#fff;cursor:pointer;font-size:13px}
+.diagram-tools button{min-height:32px;padding:6px 12px;border:1px solid #d0d7de;border-radius:4px;background:#fff;cursor:pointer;font-size:14px}
 .markdown-alert{border-left:4px solid #0969da;padding:8px 16px;background:#ddf4ff55}
 </style></head><body>
 <div id="bar">

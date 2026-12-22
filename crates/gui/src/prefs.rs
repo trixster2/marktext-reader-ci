@@ -40,7 +40,7 @@ impl Default for Preferences {
             language: "zh".into(),
             font_size: 16.0,
             line_height: 1.6,
-            max_width: 820.0,
+            max_width: 760.0,
             auto_save: false,
             show_line_numbers: true,
             show_sidebar: true,
