@@ -21,16 +21,15 @@ FIELDS = ["bg", "panel", "text", "muted", "accent", "code_bg", "border", "headin
 
 def parse_themes_rs(text):
     themes = []
-    for line in text.splitlines():
-        if "Palette {" not in line or "id:" not in line:
-            continue
-        m = re.search(r'id:\s*"([^"]+)",\s*name:\s*"([^"]+)",\s*dark:\s*(true|false)', line)
+    # Palette 块多行格式：按块切分后逐字段提取（兼容单行旧格式）
+    for block in re.findall(r"Palette\s*\{(.*?)\}", text, re.S):
+        m = re.search(r'id:\s*"([^"]+)"\s*,\s*name:\s*"([^"]+)"\s*,\s*dark:\s*(true|false)', block)
         if not m:
             continue
         t = {"id": m.group(1), "name": m.group(2), "dark": m.group(3) == "true"}
         ok = True
         for f in FIELDS:
-            fm = re.search(rf"\b{f}:\s*rgb\((\d+),(\d+),(\d+)\)", line)
+            fm = re.search(rf"\b{f}:\s*rgb\((\d+),\s*(\d+),\s*(\d+)\)", block)
             if not fm:
                 ok = False
                 break
