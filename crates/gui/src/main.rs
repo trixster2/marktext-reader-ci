@@ -544,6 +544,7 @@ enum Mode {
 /// 查找匹配缓存：(标签下标, rev, 查找串, 选项, 匹配字节区间)
 type FindCache = (usize, u64, String, search::SearchOptions, Vec<(usize, usize)>);
 /// 文件树目录缓存条目：(mtime, 条目, canonical, 是否符号链接)
+type SpellCache = ((usize, u64), Vec<(String, usize)>);
 type DirCacheEntry = (Option<SystemTime>, Vec<PathBuf>, Option<PathBuf>, bool);
 
 struct App {
@@ -578,7 +579,7 @@ struct App {
     spell_lang: String,
     spell: spell::SpellChecker,
     show_spell_panel: bool,
-    spell_cache: Option<((usize, u64), Vec<(String, usize)>)>,
+    spell_cache: Option<SpellCache>,
     show_pandoc: bool,
     pandoc_path: String,
     pandoc_detected: Option<Option<(PathBuf, String)>>, // None=未检测
@@ -2543,9 +2544,21 @@ impl eframe::App for App {
             self.pending_quit = true;
         }
 
+        // IME 组字状态：preedit 非空 = 拼音选字中。
+        // 本帧刚取消组字（was && !now）时 Esc 视为取消拼音，不取消整块编辑。
+        let ime_was_preedit = self.ime_preedit;
+        ctx.input(|i| {
+            for ev in &i.events {
+                if let egui::Event::Ime(ime) = ev {
+                    self.ime_preedit = matches!(ime, egui::ImeEvent::Preedit(t) if !t.is_empty());
+                }
+            }
+        });
+        let ime_just_ended = ime_was_preedit && !self.ime_preedit;
+
         // 自动保存：所有标签（旧版只存 active，后台标签改动永不落盘，BUG16）；
         // 逐个走 save_tab 的磁盘冲突检查，changed_on_disk 时绝不覆盖（BUG03）
-        if self.auto_save && self.last_autosave.elapsed() > Duration::from_secs(5) {
+        if self.auto_save && !self.ime_preedit && self.last_autosave.elapsed() > Duration::from_secs(5) {
             self.last_autosave = Instant::now();
             for idx in 0..self.tabs.len() {
                 let t = &self.tabs[idx];
@@ -2649,6 +2662,8 @@ impl eframe::App for App {
                 } = ev
                 {
                     if *key == egui::Key::Escape
+                        && !self.ime_preedit
+                        && !ime_just_ended
                         && !modifiers.ctrl
                         && !modifiers.shift
                         && !modifiers.alt
@@ -2879,7 +2894,7 @@ impl eframe::App for App {
                     }
                 }
                 BlockApplyNext => {
-                    if self.editing_block.is_some() {
+                    if self.editing_block.is_some() && !self.ime_preedit {
                         self.apply_block_edit_advance(true);
                     }
                 }
@@ -4471,7 +4486,7 @@ mod data_protection_tests {
     fn block_virtualization_estimate_and_visibility() {
         let doc = reader_core::parse("## 标题\n\n短段。\n\n");
         let h = estimate_block_height(&doc.blocks[1], 700.0, 16.0);
-        assert!(h >= 24.0 && h < 80.0, "{h}");
+        assert!((24.0..80.0).contains(&h), "{h}");
         // 长段估高大于短段
         let long = reader_core::parse(&"长".repeat(2000));
         assert!(estimate_block_height(&long.blocks[0], 700.0, 16.0) > h * 3.0);
