@@ -31,6 +31,11 @@ pub const RADIUS_CONTROL: f32 = 4.0;
 pub const RADIUS_CARD: f32 = 8.0;
 pub const CONTROL_HEIGHT: f32 = 32.0; // 桌面指针目标下限档
 pub const CONTROL_MIN_WIDTH: f32 = 40.0;
+pub const RADIUS_PILL: f32 = 16.0; // 状态胶囊 / 计数徽标
+pub const ROW_HEIGHT: f32 = 32.0; // 侧栏、命令面板、菜单行统一行高
+pub const TAB_HEIGHT: f32 = 32.0;
+pub const SIDEBAR_WIDTH: f32 = 264.0;
+pub const FIND_INPUT_WIDTH: f32 = 220.0;
 
 /// 把任意值吸附到 4px 阶梯。
 pub fn snap4(v: f32) -> f32 {
@@ -93,7 +98,7 @@ pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
-fn blend(c: Color32, target: Color32, t: f32) -> Color32 {
+pub fn blend(c: Color32, target: Color32, t: f32) -> Color32 {
     let m = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
     Color32::from_rgb(
         m(c.r(), target.r()),
@@ -133,6 +138,32 @@ pub fn accessible_palette(pal: Palette) -> Palette {
     }
 }
 
+/// 表面层级（Fluent alias token）：只从主题 panel/text 派生，
+/// 33 套主题共用同一套明暗关系，不为每套主题手写颜色。
+/// level: 0=面板本身，1=静止控件，2=hover，3=pressed/open。
+pub fn surface(pal: Palette, level: u8) -> Color32 {
+    match level {
+        0 => pal.panel,
+        1 => blend(pal.panel, pal.text, 0.06),
+        2 => blend(pal.panel, pal.text, 0.12),
+        _ => blend(pal.panel, pal.text, 0.18),
+    }
+}
+
+/// 选中行底色：accent 向 panel 稀释，保留主题色相但不刺眼；
+/// 文字仍用 pal.text，测试保证 33 主题下对比度 ≥4.5:1。
+pub fn selected_fill(pal: Palette) -> Color32 {
+    // 先 accent 稀释，再以文字色为背景反向修正：
+    // 个别主题（如 solarized-light）text 对 panel 本身就不足 4.5，
+    // 只向 panel 稀释永远达不到，必须把底色推离文字明度。
+    ensure_contrast(blend(pal.panel, pal.accent, 0.22), pal.text, 4.5)
+}
+
+/// 危险/错误色：固定语义红在深色主题上对比度不足，按背景修正。
+pub fn danger(pal: Palette) -> Color32 {
+    ensure_contrast(Color32::from_rgb(220, 50, 50), pal.panel, 4.5)
+}
+
 /// 全局 Style + Visuals：间距、字阶、控件尺寸、圆角、悬停/激活/焦点状态。
 /// 旧版完全没设 Style，全靠 egui 默认值（按钮内边距 4×1、目标高 ~18px）。
 pub fn apply(ctx: &egui::Context, pal: Palette) {
@@ -150,7 +181,11 @@ pub fn apply(ctx: &egui::Context, pal: Palette) {
     sp.icon_width = SPACE_L;
     sp.icon_width_inner = SPACE_M;
     sp.icon_spacing = SPACE_S;
-    sp.scroll.bar_width = SPACE_S;
+    // 滚动条：浮动细条，静止 4px 不抢阅读区，hover 展开到 10px
+    sp.scroll.floating = true;
+    sp.scroll.bar_width = 10.0;
+    sp.scroll.floating_width = SPACE_XS;
+    sp.scroll.handle_min_length = 40.0;
     sp.scroll.bar_inner_margin = SPACE_XS;
     sp.scroll.bar_outer_margin = SPACE_XS;
 
@@ -189,7 +224,10 @@ pub fn apply(ctx: &egui::Context, pal: Palette) {
     visuals.override_text_color = Some(pal.text);
     visuals.hyperlink_color = pal.accent;
     visuals.weak_text_color = Some(pal.muted);
-    visuals.selection.bg_fill = pal.selection;
+    visuals.faint_bg_color = surface(pal, 1);
+    visuals.text_edit_bg_color = Some(blend(pal.bg, pal.panel, 0.5));
+    visuals.code_bg_color = pal.code_bg;
+    visuals.selection.bg_fill = selected_fill(pal);
     visuals.selection.stroke = egui::Stroke::new(2.0_f32, pal.accent); // 焦点环
     visuals.window_corner_radius = RADIUS_CARD.into();
     visuals.menu_corner_radius = RADIUS_CARD.into();
@@ -210,27 +248,28 @@ pub fn apply(ctx: &egui::Context, pal: Palette) {
     w.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, pal.text);
     w.noninteractive.corner_radius = RADIUS_CONTROL.into();
     // 静止控件：底色与面板拉开一档，靠底色分层不靠边框
-    w.inactive.bg_fill = blend(pal.panel, pal.text, 0.06);
+    w.inactive.bg_fill = surface(pal, 1);
     w.inactive.weak_bg_fill = blend(pal.panel, pal.text, 0.04);
     w.inactive.bg_stroke = egui::Stroke::new(1.0_f32, pal.border);
     w.inactive.fg_stroke = egui::Stroke::new(1.0_f32, pal.text);
     w.inactive.corner_radius = RADIUS_CONTROL.into();
     // 悬停：底色再深一档 + 边框转 accent，给明确反馈
-    w.hovered.bg_fill = blend(pal.panel, pal.text, 0.12);
+    w.hovered.bg_fill = surface(pal, 2);
     w.hovered.weak_bg_fill = blend(pal.panel, pal.text, 0.09);
     w.hovered.bg_stroke = egui::Stroke::new(1.0_f32, pal.accent);
     w.hovered.fg_stroke = egui::Stroke::new(1.0_f32, pal.text);
     w.hovered.corner_radius = RADIUS_CONTROL.into();
     w.hovered.expansion = 0.0; // 不放大，避免工具栏抖动
                                // 按下/激活：accent 底
-    w.active.bg_fill = blend(pal.accent, pal.bg, 0.25);
-    w.active.weak_bg_fill = blend(pal.accent, pal.bg, 0.35);
+    // pressed 比 hover 再深一档且带 accent，与 hover 拉开可感知差距
+    w.active.bg_fill = blend(surface(pal, 3), pal.accent, 0.18);
+    w.active.weak_bg_fill = blend(surface(pal, 2), pal.accent, 0.14);
     w.active.bg_stroke = egui::Stroke::new(1.0_f32, pal.accent);
     w.active.fg_stroke = egui::Stroke::new(1.0_f32, pal.text);
     w.active.corner_radius = RADIUS_CONTROL.into();
     w.active.expansion = 0.0;
     // 打开的菜单/下拉
-    w.open.bg_fill = blend(pal.panel, pal.text, 0.09);
+    w.open.bg_fill = surface(pal, 3);
     w.open.weak_bg_fill = blend(pal.panel, pal.text, 0.06);
     w.open.bg_stroke = egui::Stroke::new(1.0_f32, pal.border);
     w.open.fg_stroke = egui::Stroke::new(1.0_f32, pal.text);
@@ -270,6 +309,24 @@ mod tests {
         assert_eq!(block_top_gap(true, 1, false), 32.0);
         assert_eq!(block_top_gap(true, 1, true), 0.0);
         assert_eq!(block_top_gap(false, 0, false), 0.0);
+    }
+
+    #[test]
+    fn all_themes_selected_and_danger_meet_aa() {
+        for t in THEMES {
+            let p = accessible_palette(*t);
+            assert!(
+                contrast_ratio(p.text, selected_fill(p)) >= 4.5,
+                "{} text on selected: {:.2}",
+                t.id,
+                contrast_ratio(p.text, selected_fill(p))
+            );
+            assert!(contrast_ratio(danger(p), p.panel) >= 4.5, "{} danger", t.id);
+            // 层级单调：surface 0..3 与 panel 距离递增（不回退）
+            let d = |c: Color32| contrast_ratio(c, p.panel);
+            assert!(d(surface(p, 3)) >= d(surface(p, 2)));
+            assert!(d(surface(p, 2)) >= d(surface(p, 1)));
+        }
     }
 
     #[test]

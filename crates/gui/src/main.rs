@@ -1467,7 +1467,7 @@ fn append(job: &mut LayoutJob, text: &str, st: &InlineStyle) {
             color: st.color,
             italics: st.italic,
             underline: if st.spell_bad {
-                egui::Stroke::new(1.2_f32, rgb(220, 50, 50))
+                egui::Stroke::new(1.2_f32, rgb(220, 50, 50)) // append 无 pal，拼写下划线保留语义红
             } else if st.underline {
                 egui::Stroke::new(1.0_f32, st.color)
             } else {
@@ -2097,6 +2097,7 @@ impl App {
     fn file_tree(
         &mut self,
         ui: &mut egui::Ui,
+        pal: Palette,
         dir: &Path,
         depth: usize,
         ancestors: &mut Vec<PathBuf>,
@@ -2115,15 +2116,13 @@ impl App {
                     TreeDir::TooDeep | TreeDir::Cycle => " …",
                     TreeDir::Expand => "",
                 };
-                let resp = ui
-                    .horizontal(|ui| {
-                        ui.add_space(depth as f32 * design::SPACE_L);
-                        ui.selectable_label(
-                            false,
-                            format!("{} ▣ {}{}", if open { "▾" } else { "▸" }, name, mark),
-                        )
-                    })
-                    .inner;
+                let resp = nav_row(
+                    ui,
+                    pal,
+                    false,
+                    &format!("{} ▣ {}{}", if open { "▾" } else { "▸" }, name, mark),
+                    depth as f32 * design::SPACE_L,
+                );
                 if resp.clicked() && expandable {
                     if open {
                         self.expanded.remove(&path);
@@ -2139,7 +2138,7 @@ impl App {
                         .or_else(|| std::fs::canonicalize(&path).ok());
                     if let Some(canon) = canon {
                         ancestors.push(canon);
-                        self.file_tree(ui, &path.clone(), depth + 1, ancestors);
+                        self.file_tree(ui, pal, &path.clone(), depth + 1, ancestors);
                         ancestors.pop();
                     }
                 }
@@ -2149,12 +2148,13 @@ impl App {
                     .get(self.active)
                     .map(|t| t.path.as_deref() == Some(path.as_path()))
                     .unwrap_or(false);
-                let resp = ui
-                    .horizontal(|ui| {
-                        ui.add_space(depth as f32 * design::SPACE_L + design::SPACE_L);
-                        ui.selectable_label(is_active, format!("▤ {name}"))
-                    })
-                    .inner;
+                let resp = nav_row(
+                    ui,
+                    pal,
+                    is_active,
+                    &format!("▤ {name}"),
+                    depth as f32 * design::SPACE_L + design::SPACE_L,
+                );
                 if resp.clicked() {
                     self.open_file(path.clone());
                 }
@@ -3068,15 +3068,11 @@ impl eframe::App for App {
                     ui.menu_button(s.theme, |ui| {
                         ScrollArea::vertical().max_height(460.0).show(ui, |ui| {
                             for dark in [false, true] {
-                                ui.label(
-                                    RichText::new(if dark { s.dark } else { s.light })
-                                        .small()
-                                        .color(pal.muted),
-                                );
+                                section_label(ui, pal, if dark { s.dark } else { s.light });
                                 for (i, t) in
                                     THEMES.iter().enumerate().filter(|(_, t)| t.dark == dark)
                                 {
-                                    if ui.selectable_label(self.theme_idx == i, t.name).clicked() {
+                                    if nav_row(ui, pal, self.theme_idx == i, t.name, 0.0).clicked() {
                                         self.theme_idx = i;
                                         self.follow_system_theme = false;
                                         if dark {
@@ -3096,7 +3092,8 @@ impl eframe::App for App {
                         ui.label(RichText::new(&self.status).small().color(pal.muted));
                     }
                 });
-                // 标签栏
+                // 标签栏（与菜单行拉开 4px，亲密性分组）
+                ui.add_space(design::SPACE_XS);
                 ui.horizontal(|ui| {
                     let mut close: Option<usize> = None;
                     for i in 0..self.tabs.len() {
@@ -3106,15 +3103,26 @@ impl eframe::App for App {
                         } else {
                             title
                         };
-                        if ui.selectable_label(self.active == i, label).clicked() {
+                        let tab_btn = egui::Button::selectable(self.active == i, label)
+                            .corner_radius(design::RADIUS_CONTROL)
+                            .min_size(egui::vec2(0.0, design::TAB_HEIGHT));
+                        if ui.add(tab_btn).clicked() {
                             self.active = i;
                             self.editing_block = None;
                         }
-                        if ui.small_button("✕").on_hover_text(s.close_tab).clicked() {
+                        let close_btn = egui::Button::new("✕")
+                            .frame_when_inactive(false)
+                            .corner_radius(design::RADIUS_CONTROL)
+                            .min_size(egui::vec2(24.0, design::TAB_HEIGHT));
+                        if ui.add(close_btn).on_hover_text(s.close_tab).clicked() {
                             close = Some(i);
                         }
                     }
-                    if ui.small_button("+").clicked() {
+                    let plus = egui::Button::new("+")
+                        .frame_when_inactive(false)
+                        .corner_radius(design::RADIUS_CONTROL)
+                        .min_size(egui::vec2(32.0, design::TAB_HEIGHT));
+                    if ui.add(plus).clicked() {
                         self.tabs.push(Tab::new(None, String::new()));
                         self.active = self.tabs.len() - 1;
                     }
@@ -3148,17 +3156,20 @@ impl eframe::App for App {
                 };
                 let tab = &self.tabs[self.active];
                 ui.horizontal(|ui| {
-                    ui.label(format!("{} {}", s.words, words));
-                    ui.separator();
-                    ui.label(format!("{} {}", s.characters, chars));
-                    ui.separator();
-                    ui.label(format!("{} {}", s.paragraphs, paras));
-                    ui.separator();
-                    ui.label(if self.mode == Mode::Source {
-                        s.source_mode
-                    } else {
-                        s.reading
-                    });
+                    for (k, v) in [(s.words, words), (s.characters, chars), (s.paragraphs, paras)] {
+                        ui.label(RichText::new(k).small().color(pal.muted));
+                        ui.label(RichText::new(v.to_string()).small().strong());
+                        ui.separator();
+                    }
+                    pill(
+                        ui,
+                        pal,
+                        if self.mode == Mode::Source {
+                            s.source_mode
+                        } else {
+                            s.reading
+                        },
+                    );
                     if self.spell_enabled {
                         // rev 作缓存键，不每帧全文哈希
                         let key = (self.active, tab.rev);
@@ -3180,7 +3191,7 @@ impl eframe::App for App {
                             .selectable_label(
                                 false,
                                 RichText::new(label).color(if bad > 0 {
-                                    rgb(220, 50, 50)
+                                    design::danger(pal)
                                 } else {
                                     pal.muted
                                 }),
@@ -3394,8 +3405,8 @@ impl eframe::App for App {
                 .default_width(420.0)
                 .show(ctx, |ui| {
                     ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
+                        section_label(ui, pal, s.language);
                         ui.horizontal(|ui| {
-                            ui.label(s.language);
                             if ui
                                 .selectable_label(self.lang == Lang::Zh, "简体中文")
                                 .clicked()
@@ -3421,6 +3432,7 @@ impl eframe::App for App {
                         );
                         ui.checkbox(&mut self.auto_save, s.auto_save);
                         ui.checkbox(&mut self.show_line_numbers, s.show_line_numbers);
+                        ui.add_space(design::SPACE_S);
                         ui.separator();
                         // 主题：当前 + 跟随系统时的浅/深两套（原版 followSystemTheme 等）
                         let theme_combo =
@@ -3480,7 +3492,9 @@ impl eframe::App for App {
                                 Some(true),
                             );
                         }
+                        ui.add_space(design::SPACE_S);
                         ui.separator();
+                        section_label(ui, pal, s.spellcheck);
                         // 拼写检查（原版 spellcheckerEnabled/NoUnderline/Language）
                         ui.checkbox(&mut self.spell_enabled, s.spellcheck);
                         if self.spell_enabled {
@@ -3496,7 +3510,9 @@ impl eframe::App for App {
                                 }
                             });
                         }
+                        ui.add_space(design::SPACE_S);
                         ui.separator();
+                        section_label(ui, pal, s.pandoc_convert);
                         // Pandoc（原版 showPandocConvert + 路径检测）
                         ui.checkbox(&mut self.show_pandoc, s.show_pandoc);
                         ui.label(s.pandoc_path);
@@ -3516,7 +3532,7 @@ impl eframe::App for App {
                                     ui.label(
                                         RichText::new(s.pandoc_not_found)
                                             .small()
-                                            .color(rgb(220, 50, 50)),
+                                            .color(design::danger(pal)),
                                     );
                                 }
                             }
@@ -3547,14 +3563,14 @@ impl eframe::App for App {
                 .default_width(460.0)
                 .show(ctx, |ui| {
                     if misspellings.is_empty() {
-                        ui.label(s.no_misspellings);
+                        empty_state(ui, pal, s.no_misspellings, "");
                     }
                     ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
                         for (word, count) in &misspellings {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     RichText::new(format!("{word} ×{count}"))
-                                        .color(rgb(220, 50, 50)),
+                                        .color(design::danger(pal)),
                                 );
                                 for sug in self.spell.suggestions(word) {
                                     if ui.small_button(&sug).clicked() {
@@ -3597,8 +3613,12 @@ impl eframe::App for App {
                 .anchor(egui::Align2::CENTER_TOP, [0.0, 60.0])
                 .default_width(520.0)
                 .show(ctx, |ui| {
-                    ui.text_edit_singleline(&mut self.command_text);
-                    ui.label(RichText::new(s.command_ph).small().color(pal.muted));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.command_text)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(s.command_ph),
+                    );
+                    ui.add_space(design::SPACE_XS);
                     let q = self.command_text.to_lowercase();
                     // 文件清单缓存：打开面板/磁盘变更时才全树扫描，不每帧扫
                     if self.command_files_stale {
@@ -3619,7 +3639,7 @@ impl eframe::App for App {
                             })
                             .take(30)
                         {
-                            if ui.selectable_label(false, f.to_string_lossy()).clicked() {
+                            if nav_row(ui, pal, false, &f.to_string_lossy(), 0.0).clicked() {
                                 chosen = Some(f.clone());
                             }
                         }
@@ -3635,7 +3655,7 @@ impl eframe::App for App {
         // 侧栏
         if self.show_sidebar && !self.focus_mode {
             egui::SidePanel::left("sidebar")
-                .default_width(264.0)
+                .default_width(design::SIDEBAR_WIDTH)
                 .min_width(200.0)
                 .max_width(400.0)
                 .frame(panel_frame(pal, 12, 12))
@@ -3672,31 +3692,30 @@ impl eframe::App for App {
                     ui.separator();
                     match self.side_tab {
                         SideTab::Files => {
-                            ui.label(RichText::new(s.opened_files).strong());
+                            section_label(ui, pal, s.opened_files);
                             for i in 0..self.tabs.len() {
                                 let t = self.tabs[i].title(s.untitled);
-                                if ui.selectable_label(self.active == i, t).clicked() {
+                                if nav_row(ui, pal, self.active == i, &t, 0.0).clicked() {
                                     self.active = i;
                                 }
                             }
                             ui.separator();
                             if let Some(folder) = self.folder.clone() {
-                                ui.label(
-                                    RichText::new(
-                                        folder
-                                            .file_name()
-                                            .map(|n| n.to_string_lossy().into_owned())
-                                            .unwrap_or_default(),
-                                    )
-                                    .strong(),
+                                section_label(
+                                    ui,
+                                    pal,
+                                    &folder
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_default(),
                                 );
                                 ScrollArea::vertical().show(ui, |ui| {
                                     let mut ancestors: Vec<PathBuf> =
                                         std::fs::canonicalize(&folder).into_iter().collect();
-                                    self.file_tree(ui, &folder, 0, &mut ancestors);
+                                    self.file_tree(ui, pal, &folder, 0, &mut ancestors);
                                 });
                             } else {
-                                ui.label(s.no_folder);
+                                empty_state(ui, pal, s.no_folder, "");
                                 if ui.button(s.open_folder).clicked() {
                                     if let Some(p) = rfd::FileDialog::new().pick_folder() {
                                         self.open_folder(p);
@@ -3705,8 +3724,12 @@ impl eframe::App for App {
                             }
                         }
                         SideTab::Search => {
-                            ui.label(s.find_in_folder);
-                            let resp = ui.text_edit_singleline(&mut self.folder_query);
+                            section_label(ui, pal, s.find_in_folder);
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.folder_query)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text(s.search_ph),
+                            );
                             ui.checkbox(&mut self.case_sensitive, s.case_sensitive);
                             if resp.changed() {
                                 // 防抖：停顿 300ms 才真扫全文件夹
@@ -3718,9 +3741,9 @@ impl eframe::App for App {
                             }
                             ui.separator();
                             if self.folder.is_none() {
-                                ui.label(s.no_folder);
-                            } else if self.folder_results.is_empty() {
-                                ui.label(s.no_results);
+                                empty_state(ui, pal, s.no_folder, "");
+                            } else if self.folder_results.is_empty() && !self.folder_query.is_empty() {
+                                empty_state(ui, pal, s.no_results, "");
                             }
                             let results = self.folder_results.clone();
                             ScrollArea::vertical().show(ui, |ui| {
@@ -3733,7 +3756,9 @@ impl eframe::App for App {
                                         line,
                                         text
                                     );
-                                    if ui.selectable_label(false, label).clicked() {
+                                    if nav_row(ui, pal, false, &label.replace('\n', "  "), 0.0)
+                                        .clicked()
+                                    {
                                         self.open_file(path.clone());
                                     }
                                 }
@@ -3742,18 +3767,13 @@ impl eframe::App for App {
                         SideTab::Toc => {
                             let toc = self.tabs[self.active].doc.toc();
                             if toc.is_empty() {
-                                ui.label(s.no_heading);
+                                empty_state(ui, pal, s.no_heading, "");
                             }
                             ScrollArea::vertical().show(ui, |ui| {
                                 for entry in &toc {
                                     let indent =
                                         (entry.level.saturating_sub(1)) as f32 * design::SPACE_L;
-                                    let resp = ui
-                                        .horizontal(|ui| {
-                                            ui.add_space(indent);
-                                            ui.selectable_label(false, &entry.title)
-                                        })
-                                        .inner;
+                                    let resp = nav_row(ui, pal, false, &entry.title, indent);
                                     if resp.clicked() {
                                         self.tabs[self.active].scroll_to_block =
                                             Some(entry.block_index);
@@ -3775,6 +3795,7 @@ impl eframe::App for App {
                         let find_resp = ui.add(
                             egui::TextEdit::singleline(&mut self.find_text)
                                 .id(egui::Id::new("find-input"))
+                                .desired_width(design::FIND_INPUT_WIDTH)
                                 .hint_text(s.search_ph),
                         );
                         if self.find_focus_pending {
@@ -3794,6 +3815,7 @@ impl eframe::App for App {
                         ui.label(s.replace);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.replace_text)
+                                .desired_width(design::FIND_INPUT_WIDTH)
                                 .hint_text(s.replace_ph),
                         );
                         if ui.checkbox(&mut self.case_sensitive, s.case_sensitive).changed()
@@ -3811,20 +3833,28 @@ impl eframe::App for App {
                                     .filter(|i| *i < count)
                                     .map(|i| i + 1)
                                     .unwrap_or(0);
-                                ui.label(format!("{cur}/{count}"));
+                                pill(ui, pal, &format!("{cur} / {count}"));
                             }
                             Err(e) => {
                                 ui.label(
                                     RichText::new(format!("⚠ {}", e.lines().next().unwrap_or("")))
                                         .small()
-                                        .color(rgb(220, 50, 50)),
+                                        .color(design::danger(pal)),
                                 );
                             }
                         }
-                        if ui.button("↑").clicked() {
+                        let nav_btn = |ui: &mut egui::Ui, t: &str| {
+                            ui.add(
+                                egui::Button::new(t)
+                                    .corner_radius(design::RADIUS_CONTROL)
+                                    .min_size(egui::vec2(32.0, design::CONTROL_HEIGHT)),
+                            )
+                            .clicked()
+                        };
+                        if nav_btn(ui, "↑") {
                             self.find_jump(-1);
                         }
-                        if ui.button("↓").clicked() {
+                        if nav_btn(ui, "↓") {
                             self.find_jump(1);
                         }
                         if ui.button(s.replace_one).clicked() && !self.find_text.is_empty() {
@@ -3851,7 +3881,7 @@ impl eframe::App for App {
                         if self.search_regex {
                             ui.label(RichText::new("$1").small().color(pal.muted));
                         }
-                        if ui.button("✕").clicked() {
+                        if nav_btn(ui, "✕") {
                             self.show_find = false;
                         }
                     });
@@ -3979,8 +4009,13 @@ impl eframe::App for App {
                                     ui.scroll_to_cursor(Some(egui::Align::TOP));
                                 }
                                 if editing == Some(i) {
+                                    // 编辑块卡片感：accent 左竖条由 Frame 边框近似，
+                                    // 与阅读块拉开层级（视觉，不改编辑逻辑）
                                     ui.label(
-                                        RichText::new(s.editing_block).small().color(pal.accent),
+                                        RichText::new(format!("▎{}", s.editing_block))
+                                            .small()
+                                            .strong()
+                                            .color(pal.accent),
                                     );
                                     let mut out = egui::TextEdit::multiline(
                                         &mut self.block_edit_text,
@@ -4093,9 +4128,102 @@ impl eframe::App for App {
 
 /// 面板 Frame：底色 panel + Fluent 内边距（水平/垂直，4px 阶梯）。
 fn panel_frame(pal: Palette, h: i8, v: i8) -> egui::Frame {
+    // 顶栏/侧栏/状态栏/查找栏统一：panel 底 + 1px border 分隔内容区，
+    // 层级靠底色与边线，不靠阴影（Fluent 浮层才用阴影）。
     egui::Frame::NONE
         .fill(pal.panel)
+        .stroke(egui::Stroke::new(1.0_f32, pal.border))
         .inner_margin(egui::Margin::symmetric(h, v))
+}
+
+/// 分组小标题：Caption 字号 + muted + 上方留白，设置页/侧栏共用，
+/// 代替到处 strong 大字抢层级。
+fn section_label(ui: &mut egui::Ui, pal: Palette, text: &str) {
+    ui.add_space(design::SPACE_S);
+    ui.label(
+        RichText::new(text)
+            .size(design::FONT_CAPTION)
+            .strong()
+            .color(pal.muted),
+    );
+    ui.add_space(design::SPACE_XS);
+}
+
+/// 空状态：虚线感卡片（surface 底 + border + 8px 圆角）居中说明，
+/// 代替一行裸文字贴在左上角。hint 可为空串。
+fn empty_state(ui: &mut egui::Ui, pal: Palette, title: &str, hint: &str) {
+    ui.add_space(design::SPACE_L);
+    egui::Frame::NONE
+        .fill(design::surface(pal, 1))
+        .stroke(egui::Stroke::new(1.0_f32, pal.border))
+        .corner_radius(design::RADIUS_CARD)
+        .inner_margin(egui::Margin::same(design::SPACE_L as i8))
+        .show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new(title).color(pal.muted));
+                if !hint.is_empty() {
+                    ui.add_space(design::SPACE_XS);
+                    ui.label(RichText::new(hint).small().color(pal.muted));
+                }
+            });
+        });
+    ui.add_space(design::SPACE_S);
+}
+
+/// 全宽导航行（侧栏文件/目录/搜索结果、命令面板、主题列表共用）：
+/// 32px 行高、左对齐、hover/pressed/selected 三态底色，
+/// selected 左侧 3px accent 竖条。indent 为树缩进。
+fn nav_row(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    selected: bool,
+    label: &str,
+    indent: f32,
+) -> egui::Response {
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(width, design::ROW_HEIGHT),
+        egui::Sense::click(),
+    );
+    if ui.is_rect_visible(rect) {
+        let fill = if selected {
+            design::selected_fill(pal)
+        } else if resp.is_pointer_button_down_on() {
+            design::surface(pal, 3)
+        } else if resp.hovered() {
+            design::surface(pal, 2)
+        } else {
+            Color32::TRANSPARENT
+        };
+        let painter = ui.painter().with_clip_rect(rect);
+        painter.rect_filled(rect, design::RADIUS_CONTROL, fill);
+        if selected {
+            let bar = egui::Rect::from_min_size(
+                rect.min + egui::vec2(0.0, design::SPACE_XS),
+                egui::vec2(3.0, design::ROW_HEIGHT - design::SPACE_S),
+            );
+            painter.rect_filled(bar, 2.0, pal.accent);
+        }
+        painter.text(
+            rect.min + egui::vec2(design::SPACE_M + indent, design::ROW_HEIGHT / 2.0),
+            egui::Align2::LEFT_CENTER,
+            label,
+            FontId::new(design::FONT_BODY, FontFamily::Proportional),
+            pal.text,
+        );
+    }
+    resp
+}
+
+/// 状态胶囊：模式/计数等短状态，pill 圆角 + surface 底 + Caption 字。
+fn pill(ui: &mut egui::Ui, pal: Palette, text: &str) {
+    egui::Frame::NONE
+        .fill(design::surface(pal, 1))
+        .corner_radius(design::RADIUS_PILL)
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).small().color(pal.muted));
+        });
 }
 
 fn install_cjk_font(ctx: &egui::Context) {
