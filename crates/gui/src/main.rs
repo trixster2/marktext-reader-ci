@@ -371,6 +371,17 @@ fn block_visible(block_top: f32, height: f32, clip_top: f32, clip_bottom: f32) -
     block_top + height >= clip_top - OVERSCAN && block_top <= clip_bottom + OVERSCAN
 }
 
+/// 拖放可接受：文件夹，或 .md/.markdown/.txt 文件（大小写不敏感）。
+fn drop_acceptable(path: &Path) -> bool {
+    if path.is_dir() {
+        return true;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown" | "txt"))
+        .unwrap_or(false)
+}
+
 /// 快捷键动作（对照原版 keybindingsWindows.ts 语义）。
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum KeyAction {
@@ -2552,14 +2563,31 @@ impl eframe::App for App {
                 .filter_map(|f| f.path.clone())
                 .collect()
         });
+        let mut rejected = 0usize;
         for path in dropped {
-            if path.is_dir() {
+            if !drop_acceptable(&path) {
+                rejected += 1;
+            } else if path.is_dir() {
                 self.open_folder(path);
             } else {
                 self.open_file(path);
             }
         }
-        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+        if rejected > 0 {
+            self.status = if self.lang == Lang::Zh {
+                format!("已忽略 {rejected} 个非 Markdown 文件（仅 .md/.markdown/.txt）")
+            } else {
+                format!("Ignored {rejected} non-Markdown file(s)")
+            };
+        }
+        // 悬停提示只在有可接受文件时显示（路径未知时保守显示）
+        let hover_ok = ctx.input(|i| {
+            i.raw.hovered_files.iter().any(|f| match &f.path {
+                Some(p) => drop_acceptable(p),
+                None => true,
+            })
+        });
+        if hover_ok {
             let painter = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Foreground,
                 egui::Id::new("drop-hint"),
@@ -4452,6 +4480,17 @@ mod data_protection_tests {
         assert!(block_visible(1500.0, 50.0, 0.0, 800.0)); // overscan 内
         assert!(!block_visible(5000.0, 50.0, 0.0, 800.0));
         assert!(!block_visible(-5000.0, 50.0, 0.0, 800.0));
+    }
+
+    #[test]
+    fn drop_filter_extensions() {
+        assert!(drop_acceptable(Path::new("a.md")));
+        assert!(drop_acceptable(Path::new("a.MARKDOWN")));
+        assert!(drop_acceptable(Path::new("a.txt")));
+        assert!(!drop_acceptable(Path::new("a.png")));
+        assert!(!drop_acceptable(Path::new("a.exe")));
+        assert!(!drop_acceptable(Path::new("noext")));
+        assert!(drop_acceptable(Path::new("."))); // 文件夹
     }
 
     #[test]
