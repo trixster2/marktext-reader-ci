@@ -42,6 +42,9 @@ struct Tab {
     disk_hash: Option<u64>,
     changed_on_disk: bool,
     scroll_to_block: Option<usize>,
+    /// 内容修订号：每次 source 变更 +1，统计/查找/行号缓存以此失效，
+    /// 避免每帧全文哈希/计数。
+    rev: u64,
 }
 impl Tab {
     fn new(path: Option<PathBuf>, source: String) -> Self {
@@ -63,6 +66,7 @@ impl Tab {
             disk_hash,
             changed_on_disk: false,
             scroll_to_block: None,
+            rev: 0,
         }
     }
     fn title(&self, untitled: &str) -> String {
@@ -83,6 +87,7 @@ impl Tab {
         self.doc = reader_core::parse(&src);
         self.source = src;
         self.dirty = true;
+        self.rev += 1;
     }
 }
 
@@ -253,6 +258,96 @@ fn rebuild_source(doc: &Document, edited_idx: usize, edited_text: &str) -> Strin
     parts.join("\n\n") + "\n"
 }
 
+// ---------- 选区格式化纯逻辑（可测） ----------
+/// 字符下标 -> 字节下标（越界钳到末尾）。
+fn char_to_byte(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+fn byte_to_char(s: &str, byte_idx: usize) -> usize {
+    s[..byte_idx.min(s.len())].chars().count()
+}
+
+/// 用 before/after 包裹字符选区 [start,end)；无选区（start==end）在光标处
+/// 插入一对标记。返回 (新文本, 新选区字符区间)——新选区仍选中原文，
+/// 可连按 Ctrl+B/Ctrl+I 叠加。选区已带同一对标记时则去掉（toggle）。
+fn wrap_range(
+    text: &str,
+    start: usize,
+    end: usize,
+    before: &str,
+    after: &str,
+) -> (String, usize, usize) {
+    let (lo, hi) = (start.min(end), start.max(end));
+    let b_lo = char_to_byte(text, lo);
+    let b_hi = char_to_byte(text, hi);
+    let sel = &text[b_lo..b_hi];
+    if !after.is_empty()
+        && sel.len() >= before.len() + after.len()
+        && sel.starts_with(before)
+        && sel.ends_with(after)
+    {
+        let inner = &sel[before.len()..sel.len() - after.len()];
+        let out = format!("{}{}{}", &text[..b_lo], inner, &text[b_hi..]);
+        return (out, lo, lo + inner.chars().count());
+    }
+    let out = format!("{}{before}{sel}{after}{}", &text[..b_lo], &text[b_hi..]);
+    let shift = before.chars().count();
+    (out, lo + shift, hi + shift)
+}
+
+/// 给选区覆盖的每一行加行首前缀（标题/引用/列表）；已有该前缀则去掉。
+fn prefix_lines(text: &str, start: usize, end: usize, prefix: &str) -> (String, usize, usize) {
+    let (lo, hi) = (start.min(end), start.max(end));
+    let b_lo = char_to_byte(text, lo);
+    let line_start = text[..b_lo].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let b_hi = char_to_byte(text, hi);
+    let line_end = text[b_hi..]
+        .find('\n')
+        .map(|i| b_hi + i)
+        .unwrap_or(text.len());
+    let block = &text[line_start..line_end];
+    let lines: Vec<&str> = block.split('\n').collect();
+    let all_prefixed = lines.iter().all(|l| l.starts_with(prefix));
+    let new_block = lines
+        .iter()
+        .map(|l| {
+            if all_prefixed {
+                l[prefix.len()..].to_string()
+            } else if l.starts_with(prefix) {
+                l.to_string()
+            } else {
+                format!("{prefix}{l}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let out = format!("{}{}{}", &text[..line_start], new_block, &text[line_end..]);
+    let new_lo = byte_to_char(&out, line_start);
+    let new_hi = new_lo + new_block.chars().count();
+    (out, new_lo, new_hi)
+}
+
+/// 把待定位选区（查找跳转/格式后保持选区）应用到编辑框并滚动可见。
+fn apply_pending_cursor(
+    out: &mut egui::text_edit::TextEditOutput,
+    ui: &egui::Ui,
+    pending: (usize, usize),
+) {
+    use egui::text::{CCursor, CCursorRange};
+    let range = CCursorRange::two(CCursor::new(pending.0), CCursor::new(pending.1));
+    out.state.cursor.set_char_range(Some(range));
+    out.state.clone().store(ui.ctx(), out.response.id);
+    out.response.request_focus();
+    let rect = out
+        .galley
+        .pos_from_cursor(CCursor::new(pending.0))
+        .translate(out.galley_pos.to_vec2());
+    ui.scroll_to_rect(rect, Some(egui::Align::Center));
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum SideTab {
     Files,
@@ -264,6 +359,11 @@ enum Mode {
     Wysiwyg,
     Source,
 }
+
+/// 查找匹配缓存：(标签下标, rev, 查找串, 选项, 匹配字节区间)
+type FindCache = (usize, u64, String, search::SearchOptions, Vec<(usize, usize)>);
+/// 文件树目录缓存条目：(mtime, 条目, canonical, 是否符号链接)
+type DirCacheEntry = (Option<SystemTime>, Vec<PathBuf>, Option<PathBuf>, bool);
 
 struct App {
     tabs: Vec<Tab>,
@@ -323,6 +423,34 @@ struct App {
     quit_confirmed: bool,
     screenshot_path: Option<PathBuf>,
     frames: u32,
+    // --- 第一批交互改动状态 ---
+    /// 块编辑框下一帧自动聚焦
+    block_focus_pending: bool,
+    /// 查找框下一帧自动聚焦
+    find_focus_pending: bool,
+    /// 源码/块编辑框最近选区（字符区间），格式快捷键作用于此
+    source_selection: Option<(usize, usize)>,
+    block_selection: Option<(usize, usize)>,
+    /// 待应用到源码编辑框的选区（查找跳转），字符区间
+    pending_source_cursor: Option<(usize, usize)>,
+    pending_block_cursor: Option<(usize, usize)>,
+    /// 查找当前项下标（None=未定位）
+    find_current: Option<usize>,
+    /// 查找匹配缓存：(标签下标, rev, 查找串, 选项, 匹配字节区间)
+    find_cache: Option<FindCache>,
+    /// 状态栏统计缓存：(标签下标, rev, 字数, 字符数, 段落数)
+    stats_cache: Option<(usize, u64, usize, usize, usize)>,
+    /// 行号串缓存：(标签下标, rev, 文本)
+    line_numbers_cache: Option<(usize, u64, String)>,
+    /// 文件树目录缓存：目录 -> (mtime, 条目, canonical, 是否符号链接)
+    dir_cache: HashMap<PathBuf, DirCacheEntry>,
+    /// 命令面板文件清单缓存（打开时刷新，不每帧全树扫描）
+    command_files: Vec<PathBuf>,
+    command_files_stale: bool,
+    /// 文件夹搜索防抖：输入后停顿才真扫
+    folder_search_pending_since: Option<Instant>,
+    /// 源码打字防抖解析：停顿后才全文 parse
+    pending_parse_since: Option<Instant>,
 }
 
 impl App {
@@ -394,6 +522,21 @@ impl App {
             quit_confirmed: false,
             screenshot_path,
             frames: 0,
+            block_focus_pending: false,
+            find_focus_pending: false,
+            source_selection: None,
+            block_selection: None,
+            pending_source_cursor: None,
+            pending_block_cursor: None,
+            find_current: None,
+            find_cache: None,
+            stats_cache: None,
+            line_numbers_cache: None,
+            dir_cache: HashMap::new(),
+            command_files: vec![],
+            command_files_stale: true,
+            folder_search_pending_since: None,
+            pending_parse_since: None,
         };
         for p in initial {
             if p.is_dir() {
@@ -455,7 +598,17 @@ impl App {
     fn open_folder(&mut self, path: PathBuf) {
         self.expanded.insert(path.clone());
         self.folder = Some(path);
+        self.dir_cache.clear();
+        self.command_files_stale = true;
         self.start_watcher();
+    }
+
+    /// 源码防抖解析到期/切模式/导出前调用：把 doc 追上 source。
+    fn flush_parse(&mut self) {
+        if self.pending_parse_since.take().is_some() {
+            let tab = &mut self.tabs[self.active];
+            tab.doc = reader_core::parse(&tab.source);
+        }
     }
 
     /// 文件监听（原版 chokidar watcher 的对应物）：监听文件夹+已打开文件，
@@ -1810,7 +1963,29 @@ impl App {
         }
     }
 
+    /// 进入某块编辑：载入该块 Markdown、请求自动聚焦。
+    fn start_block_edit(&mut self, idx: usize) {
+        let Some(block) = self.tabs[self.active].doc.blocks.get(idx).cloned() else {
+            return;
+        };
+        let single = Document {
+            blocks: vec![block],
+            front_matter: None,
+            footnotes: vec![],
+        };
+        self.block_edit_text = trim_trailing_newlines(&single.to_markdown()).to_string();
+        self.block_selection = None;
+        self.editing_block = Some(idx);
+        self.block_focus_pending = true;
+    }
+
     fn apply_block_edit(&mut self) {
+        self.apply_block_edit_advance(false);
+    }
+
+    /// 应用块编辑；advance=true（Ctrl+Enter）时自动进入下一块继续改，
+    /// 没有下一块则退出编辑。连改多段不摸鼠标。
+    fn apply_block_edit_advance(&mut self, advance: bool) {
         let Some(idx) = self.editing_block.take() else {
             return;
         };
@@ -1820,6 +1995,10 @@ impl App {
         let tab = &mut self.tabs[self.active];
         let src = rebuild_source(&tab.doc, idx, &text);
         tab.set_source(src, true);
+        if advance && idx + 1 < self.tabs[self.active].doc.blocks.len() {
+            self.start_block_edit(idx + 1);
+            self.tabs[self.active].scroll_to_block = Some(idx + 1);
+        }
     }
 
     fn undo_active(&mut self) {
@@ -1839,19 +2018,72 @@ impl App {
             tab.doc = reader_core::parse(&next);
             tab.source = next;
             tab.dirty = true;
+            tab.rev += 1;
         }
     }
 
+    /// 格式作用于选区：块编辑时包块内选区，源码模式包源码选区；
+    /// 无选区在光标处插入标记对；所见即所得未编辑时进源码模式定位文末。
+    /// 绝不再往文末追加模板（旧版 wrap_selection 的误改来源）。
     fn wrap_selection(&mut self, before: &str, after: &str) {
-        // 源码模式/块编辑时包裹选中文本的简化版：作用于块编辑框或整篇末尾插入模板
         if self.editing_block.is_some() {
-            self.block_edit_text = format!("{before}{}{after}", self.block_edit_text);
-        } else {
+            let (a, b) = self
+                .block_selection
+                .unwrap_or((self.block_edit_text.chars().count(), self.block_edit_text.chars().count()));
+            let (out, na, nb) = wrap_range(&self.block_edit_text, a, b, before, after);
+            self.block_edit_text = out;
+            self.block_selection = Some((na, nb));
+            self.pending_block_cursor = Some((na, nb));
+            self.block_focus_pending = true;
+        } else if self.mode == Mode::Source {
+            self.flush_parse();
             let tab = &mut self.tabs[self.active];
-            let src = format!("{}\n{before}文本{after}\n", tab.source.trim_end());
-            tab.set_source(src, true);
+            let end = tab.source.chars().count();
+            let (a, b) = self.source_selection.unwrap_or((end, end));
+            let (out, na, nb) = wrap_range(&tab.source, a, b, before, after);
+            tab.set_source(out, true);
+            self.source_selection = Some((na, nb));
+            self.pending_source_cursor = Some((na, nb));
+        } else {
+            // 阅读态没有选区概念：切源码模式并把光标放文末，用户选中再按
+            self.mode = Mode::Source;
+            let end = self.tabs[self.active].source.chars().count();
+            self.pending_source_cursor = Some((end, end));
+            self.status = if self.lang == Lang::Zh {
+                "已切源码模式：选中文字后 Ctrl+B/I 只包选区".into()
+            } else {
+                "Source mode: select text, then Ctrl+B/I wraps the selection".into()
+            };
         }
     }
+
+    /// 行首前缀（标题/引用/列表）作用于选区覆盖的行。
+    fn prefix_selection(&mut self, prefix: &str) {
+        if self.editing_block.is_some() {
+            let (a, b) = self.block_selection.unwrap_or((0, 0));
+            let (out, na, nb) = prefix_lines(&self.block_edit_text, a, b, prefix);
+            self.block_edit_text = out;
+            self.block_selection = Some((na, nb));
+            self.pending_block_cursor = Some((na, nb));
+            self.block_focus_pending = true;
+        } else if self.mode == Mode::Source {
+            self.flush_parse();
+            let tab = &mut self.tabs[self.active];
+            let (a, b) = self.source_selection.unwrap_or((0, 0));
+            let (out, na, nb) = prefix_lines(&tab.source, a, b, prefix);
+            tab.set_source(out, true);
+            self.source_selection = Some((na, nb));
+            self.pending_source_cursor = Some((na, nb));
+        } else {
+            self.mode = Mode::Source;
+            self.status = if self.lang == Lang::Zh {
+                "已切源码模式：选中行后可用列表/引用快捷键".into()
+            } else {
+                "Source mode for line-prefix shortcuts".into()
+            };
+        }
+    }
+
 }
 
 impl eframe::App for App {
@@ -2101,11 +2333,11 @@ impl eframe::App for App {
                             ui.close();
                         }
                         if ui.button(s.heading).clicked() {
-                            self.wrap_selection("## ", "");
+                            self.prefix_selection("## ");
                             ui.close();
                         }
                         if ui.button(s.quote).clicked() {
-                            self.wrap_selection("> ", "");
+                            self.prefix_selection("> ");
                             ui.close();
                         }
                     });
@@ -2872,30 +3104,58 @@ impl eframe::App for App {
                     .as_ref()
                     .and_then(|p| p.parent().map(|d| d.to_path_buf()));
                 if self.mode == Mode::Source {
-                    // 源码模式（原版 CodeMirror 对应物）：等宽编辑 + 行号
-                    let mut src = self.tabs[self.active].source.clone();
-                    ScrollArea::vertical().show(ui, |ui| {
-                        ui.horizontal_top(|ui| {
-                            if self.show_line_numbers {
-                                let nums: String = (1..=src.lines().count().max(1))
+                    // 源码模式（原版 CodeMirror 对应物）：等宽编辑 + 行号。
+                    // 直接编辑 tab.source，不每帧整篇克隆；打字只记
+                    // pending_parse_since，停顿 200ms 才全文 parse。
+                    let font_size = self.font_size;
+                    let nums = if self.show_line_numbers {
+                        let tab = &self.tabs[self.active];
+                        match &self.line_numbers_cache {
+                            Some((a, r, t)) if *a == self.active && *r == tab.rev => t.clone(),
+                            _ => {
+                                let t: String = (1..=tab.source.lines().count().max(1))
                                     .map(|n| n.to_string())
                                     .collect::<Vec<_>>()
                                     .join("\n");
+                                self.line_numbers_cache =
+                                    Some((self.active, tab.rev, t.clone()));
+                                t
+                            }
+                        }
+                    } else {
+                        String::new()
+                    };
+                    ScrollArea::vertical().show(ui, |ui| {
+                        ui.horizontal_top(|ui| {
+                            if self.show_line_numbers {
                                 ui.label(
                                     RichText::new(nums)
                                         .monospace()
-                                        .size(self.font_size * 0.9)
+                                        .size(font_size * 0.9)
                                         .color(pal.muted),
                                 );
                             }
-                            let resp = ui.add(
-                                egui::TextEdit::multiline(&mut src)
-                                    .font(FontId::new(self.font_size * 0.95, FontFamily::Monospace))
-                                    .desired_width(f32::INFINITY)
-                                    .desired_rows(40),
-                            );
-                            if resp.changed() {
-                                self.tabs[self.active].set_source(src, false);
+                            let mut out = egui::TextEdit::multiline(
+                                &mut self.tabs[self.active].source,
+                            )
+                            .id(egui::Id::new("source-editor"))
+                            .font(FontId::new(font_size * 0.95, FontFamily::Monospace))
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(40)
+                            .show(ui);
+                            if let Some(range) = out.cursor_range {
+                                let r = range.as_sorted_char_range();
+                                self.source_selection = Some((r.start, r.end));
+                            }
+                            if out.response.changed() {
+                                let tab = &mut self.tabs[self.active];
+                                tab.dirty = true;
+                                tab.rev += 1;
+                                self.pending_parse_since = Some(Instant::now());
+                            }
+                            if let Some(pending) = self.pending_source_cursor.take() {
+                                apply_pending_cursor(&mut out, ui, pending);
+                                self.source_selection = Some(pending);
                             }
                         });
                     });
@@ -2933,14 +3193,28 @@ impl eframe::App for App {
                                     ui.label(
                                         RichText::new(s.editing_block).small().color(pal.accent),
                                     );
-                                    ui.add(
-                                        egui::TextEdit::multiline(&mut self.block_edit_text)
-                                            .font(FontId::new(
-                                                self.font_size * 0.95,
-                                                FontFamily::Monospace,
-                                            ))
-                                            .desired_width(f32::INFINITY),
-                                    );
+                                    let mut out = egui::TextEdit::multiline(
+                                        &mut self.block_edit_text,
+                                    )
+                                    .id(egui::Id::new("block-editor"))
+                                    .font(FontId::new(
+                                        self.font_size * 0.95,
+                                        FontFamily::Monospace,
+                                    ))
+                                    .desired_width(f32::INFINITY)
+                                    .show(ui);
+                                    if self.block_focus_pending {
+                                        out.response.request_focus();
+                                        self.block_focus_pending = false;
+                                    }
+                                    if let Some(range) = out.cursor_range {
+                                        let r = range.as_sorted_char_range();
+                                        self.block_selection = Some((r.start, r.end));
+                                    }
+                                    if let Some(pending) = self.pending_block_cursor.take() {
+                                        apply_pending_cursor(&mut out, ui, pending);
+                                        self.block_selection = Some(pending);
+                                    }
                                     ui.horizontal(|ui| {
                                         if ui.button(s.apply).clicked() {
                                             self.apply_block_edit();
@@ -2948,6 +3222,15 @@ impl eframe::App for App {
                                         if ui.button(s.cancel).clicked() {
                                             self.editing_block = None;
                                         }
+                                        ui.label(
+                                            RichText::new(if self.lang == Lang::Zh {
+                                                "Ctrl+Enter 应用并下一块 · Esc 取消"
+                                            } else {
+                                                "Ctrl+Enter apply+next · Esc cancel"
+                                            })
+                                            .small()
+                                            .color(pal.muted),
+                                        );
                                     });
                                 } else {
                                     let dim = self.focus_mode && editing.is_some();
@@ -2959,15 +3242,8 @@ impl eframe::App for App {
                                         ui.set_opacity(1.0);
                                     }
                                     if clicked {
-                                        let single = Document {
-                                            blocks: vec![block.clone()],
-                                            front_matter: None,
-                                            footnotes: vec![],
-                                        };
-                                        self.block_edit_text =
-                                            trim_trailing_newlines(&single.to_markdown())
-                                                .to_string();
-                                        self.editing_block = Some(i);
+                                        self.flush_parse();
+                                        self.start_block_edit(i);
                                     }
                                 }
                                 ui.add_space(design::block_bottom_gap(is_heading, self.font_size));
@@ -3341,6 +3617,27 @@ mod data_protection_tests {
         files.sort();
         assert_eq!(files.len(), 2, "{files:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wrap_range_wraps_selection_only_and_toggles() {
+        // 只包选区，不动其余文本；新选区仍选中原文
+        let (out, a, b) = wrap_range("你好世界", 2, 4, "**", "**");
+        assert_eq!(out, "你好**世界**");
+        assert_eq!((a, b), (4, 6));
+        // 已带标记再按一次去掉（toggle）
+        let (out, a, b) = wrap_range("你好**世界**", 2, 8, "**", "**");
+        assert_eq!(out, "你好世界");
+        assert_eq!((a, b), (2, 4));
+        // 无选区在光标处插入标记对
+        let (out, a, b) = wrap_range("ab", 1, 1, "*", "*");
+        assert_eq!(out, "a**b");
+        assert_eq!((a, b), (2, 2));
+        // 行首前缀作用于选区覆盖的行，再按去掉
+        let (out, _, _) = prefix_lines("甲\n乙\n丙", 2, 3, "- ");
+        assert_eq!(out, "甲\n- 乙\n丙");
+        let (out, _, _) = prefix_lines("甲\n- 乙\n丙", 2, 5, "- ");
+        assert_eq!(out, "甲\n乙\n丙");
     }
 
     #[test]
