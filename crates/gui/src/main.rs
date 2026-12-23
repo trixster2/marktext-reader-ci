@@ -700,6 +700,49 @@ impl App {
         }
     }
 
+    /// 目录条目（带缓存）：mtime 未变直接用缓存，不每帧 read_dir+排序。
+    /// watcher 事件与打开新文件夹时整表失效（见 poll_watcher/open_folder）。
+    fn list_dir_cached(&mut self, dir: &Path) -> Vec<PathBuf> {
+        let mtime = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
+        if let Some((m, entries, _, _)) = self.dir_cache.get(dir) {
+            if *m == mtime && mtime.is_some() {
+                return entries.clone();
+            }
+        }
+        let entries = list_dir(dir);
+        let canon = std::fs::canonicalize(dir).ok();
+        let link = is_symlink(dir);
+        self.dir_cache
+            .insert(dir.to_path_buf(), (mtime, entries.clone(), canon, link));
+        entries
+    }
+
+    /// 文件树目录动作（canonical/符号链接走缓存，不每帧 syscall）。
+    fn tree_dir_action_cached(
+        &mut self,
+        path: &Path,
+        depth: usize,
+        ancestors: &[PathBuf],
+    ) -> TreeDir {
+        if depth >= MAX_TREE_DEPTH {
+            return TreeDir::TooDeep;
+        }
+        let (_, _, canon, link) = match self.dir_cache.get(path) {
+            Some(e) => e.clone(),
+            None => {
+                let _ = self.list_dir_cached(path);
+                self.dir_cache.get(path).cloned().unwrap_or_default()
+            }
+        };
+        if link {
+            TreeDir::Symlink
+        } else if canon.map(|c| ancestors.contains(&c)).unwrap_or(false) {
+            TreeDir::Cycle
+        } else {
+            TreeDir::Expand
+        }
+    }
+
     /// 文件监听（原版 chokidar watcher 的对应物）：监听文件夹+已打开文件，
     /// 外部变更时未修改的标签自动重载，已修改的提示。
     fn start_watcher(&mut self) {
@@ -744,6 +787,9 @@ impl App {
         if changed.is_empty() {
             return;
         }
+        // 磁盘有变更：文件树/命令面板缓存失效，下帧重读
+        self.dir_cache.clear();
+        self.command_files_stale = true;
         ctx.request_repaint();
         changed.sort();
         changed.dedup();
@@ -772,6 +818,7 @@ impl App {
                                 tab.doc = reader_core::parse(&src);
                                 tab.disk_hash = Some(content_hash(&bytes));
                                 tab.source = src;
+                                tab.rev += 1;
                                 tab.disk_mtime = mtime;
                             }
                         }
@@ -1013,6 +1060,7 @@ impl App {
     }
 
     fn export_pandoc(&mut self, format: &'static pandoc::ExportFormat) {
+        self.flush_parse();
         let s = strings(self.lang);
         let Some((exe, _)) = self.pandoc_info() else {
             self.status = s.pandoc_not_found.to_string();
@@ -1073,6 +1121,7 @@ impl App {
     }
 
     fn export(&mut self, pdf: bool) {
+        self.flush_parse();
         let s = strings(self.lang);
         let tab = &self.tabs[self.active];
         let stem = tab
@@ -1890,6 +1939,7 @@ enum TreeDir {
 
 /// 文件树目录可否展开：符号链接目录不跟随（防 a->.. 成环无限递归，BUG14），
 /// 另有深度上限与祖先 canonical 去重兜底（bind mount 等）。
+#[cfg(test)]
 fn tree_dir_action(path: &Path, depth: usize, ancestors: &[PathBuf]) -> TreeDir {
     if is_symlink(path) {
         TreeDir::Symlink
@@ -1945,13 +1995,13 @@ impl App {
         depth: usize,
         ancestors: &mut Vec<PathBuf>,
     ) {
-        for path in list_dir(dir) {
+        for path in self.list_dir_cached(dir) {
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
             if path.is_dir() {
-                let action = tree_dir_action(&path, depth, ancestors);
+                let action = self.tree_dir_action_cached(&path, depth, ancestors);
                 let expandable = action == TreeDir::Expand;
                 let open = expandable && self.expanded.contains(&path);
                 let mark = match action {
@@ -1976,7 +2026,12 @@ impl App {
                     }
                 }
                 if open {
-                    if let Ok(canon) = std::fs::canonicalize(&path) {
+                    let canon = self
+                        .dir_cache
+                        .get(&path)
+                        .and_then(|e| e.2.clone())
+                        .or_else(|| std::fs::canonicalize(&path).ok());
+                    if let Some(canon) = canon {
                         ancestors.push(canon);
                         self.file_tree(ui, &path.clone(), depth + 1, ancestors);
                         ancestors.pop();
@@ -2097,6 +2152,7 @@ impl App {
             tab.doc = reader_core::parse(&prev);
             tab.source = prev;
             tab.dirty = true;
+            tab.rev += 1;
         }
     }
 
@@ -2257,7 +2313,6 @@ impl App {
             Err(e) => self.status = e.lines().next().unwrap_or("").to_string(),
         }
     }
-
 }
 
 impl eframe::App for App {
@@ -2320,6 +2375,63 @@ impl eframe::App for App {
                 if t.dirty && !t.changed_on_disk && t.path.is_some() {
                     self.save_tab(idx, true);
                 }
+            }
+        }
+
+        // 拖文件打开：.md 直接开标签，文件夹作工作区打开
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        for path in dropped {
+            if path.is_dir() {
+                self.open_folder(path);
+            } else {
+                self.open_file(path);
+            }
+        }
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("drop-hint"),
+            ));
+            let rect = ctx.screen_rect();
+            painter.rect_stroke(
+                rect.shrink(8.0),
+                12.0,
+                egui::Stroke::new(2.0_f32, pal.accent),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                if self.lang == Lang::Zh {
+                    "松开打开文件"
+                } else {
+                    "Drop to open"
+                },
+                FontId::proportional(28.0),
+                pal.accent,
+            );
+        }
+
+        // 防抖：源码解析（停顿 200ms）、文件夹搜索（停顿 300ms）
+        if let Some(t) = self.pending_parse_since {
+            if t.elapsed() > Duration::from_millis(200) {
+                self.flush_parse();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(210));
+            }
+        }
+        if let Some(t) = self.folder_search_pending_since {
+            if t.elapsed() > Duration::from_millis(300) {
+                self.folder_search_pending_since = None;
+                self.folder_search();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(310));
             }
         }
 
@@ -2675,6 +2787,7 @@ impl eframe::App for App {
                         ui.checkbox(&mut self.show_sidebar, s.sidebar);
                         let mut src = self.mode == Mode::Source;
                         if ui.checkbox(&mut src, s.source_mode).changed() {
+                            self.flush_parse();
                             self.mode = if src { Mode::Source } else { Mode::Wysiwyg };
                         }
                         ui.checkbox(&mut self.typewriter, s.typewriter);
@@ -2750,17 +2863,30 @@ impl eframe::App for App {
         egui::TopBottomPanel::bottom("status")
             .frame(panel_frame(pal, 12, 4))
             .show(ctx, |ui| {
+                // 统计缓存：rev 不变不每帧全文字数/字符数
+                let (words, chars, paras) = {
+                    let tab = &self.tabs[self.active];
+                    match self.stats_cache {
+                        Some((a, r, w, c, p)) if a == self.active && r == tab.rev => (w, c, p),
+                        _ => {
+                            let v = (
+                                tab.doc.word_count(),
+                                tab.source.chars().filter(|c| !c.is_whitespace()).count(),
+                                tab.doc.blocks.len(),
+                            );
+                            self.stats_cache =
+                                Some((self.active, tab.rev, v.0, v.1, v.2));
+                            v
+                        }
+                    }
+                };
                 let tab = &self.tabs[self.active];
                 ui.horizontal(|ui| {
-                    ui.label(format!("{} {}", s.words, tab.doc.word_count()));
+                    ui.label(format!("{} {}", s.words, words));
                     ui.separator();
-                    ui.label(format!(
-                        "{} {}",
-                        s.characters,
-                        tab.source.chars().filter(|c| !c.is_whitespace()).count()
-                    ));
+                    ui.label(format!("{} {}", s.characters, chars));
                     ui.separator();
-                    ui.label(format!("{} {}", s.paragraphs, tab.doc.blocks.len()));
+                    ui.label(format!("{} {}", s.paragraphs, paras));
                     ui.separator();
                     ui.label(if self.mode == Mode::Source {
                         s.source_mode
@@ -3201,11 +3327,17 @@ impl eframe::App for App {
                     ui.text_edit_singleline(&mut self.command_text);
                     ui.label(RichText::new(s.command_ph).small().color(pal.muted));
                     let q = self.command_text.to_lowercase();
-                    let mut files = vec![];
-                    if let Some(f) = &self.folder {
-                        collect_md_files(f, &mut files, 0);
+                    // 文件清单缓存：打开面板/磁盘变更时才全树扫描，不每帧扫
+                    if self.command_files_stale {
+                        let mut files = vec![];
+                        if let Some(f) = &self.folder.clone() {
+                            collect_md_files(f, &mut files, 0);
+                        }
+                        files.extend(self.recent.clone());
+                        self.command_files = files;
+                        self.command_files_stale = false;
                     }
-                    files.extend(self.recent.clone());
+                    let files = self.command_files.clone();
                     ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                         for f in files
                             .iter()
@@ -3303,7 +3435,12 @@ impl eframe::App for App {
                             ui.label(s.find_in_folder);
                             let resp = ui.text_edit_singleline(&mut self.folder_query);
                             ui.checkbox(&mut self.case_sensitive, s.case_sensitive);
-                            if resp.changed() || ui.button(s.search).clicked() {
+                            if resp.changed() {
+                                // 防抖：停顿 300ms 才真扫全文件夹
+                                self.folder_search_pending_since = Some(Instant::now());
+                            }
+                            if ui.button(s.search).clicked() {
+                                self.folder_search_pending_since = None;
                                 self.folder_search();
                             }
                             ui.separator();
