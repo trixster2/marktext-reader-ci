@@ -2084,6 +2084,91 @@ impl App {
         }
     }
 
+    /// 查找匹配（缓存：标签/rev/查找串/选项不变不重算）。
+    fn find_matches(&mut self) -> Vec<(usize, usize)> {
+        let opts = self.search_options();
+        let tab = &self.tabs[self.active];
+        let key = (self.active, tab.rev, self.find_text.clone(), opts);
+        if let Some((a, r, t, o, m)) = &self.find_cache {
+            if (*a, *r, t.as_str(), *o) == (key.0, key.1, key.2.as_str(), key.3) {
+                return m.clone();
+            }
+        }
+        let matches = if self.find_text.is_empty() {
+            vec![]
+        } else {
+            search::find_all(&tab.source, &self.find_text, opts).unwrap_or_default()
+        };
+        self.find_cache = Some((key.0, key.1, key.2, key.3, matches.clone()));
+        matches
+    }
+
+    /// 查找跳转：dir=+1 下一个 / -1 上一个，循环。源码模式选区高亮定位；
+    /// 阅读态滚动到近似块（按空行分块估算）并记住选区，切源码即定位。
+    fn find_jump(&mut self, dir: i32) {
+        let matches = self.find_matches();
+        if matches.is_empty() {
+            self.find_current = None;
+            return;
+        }
+        let cur = match self.find_current {
+            Some(i) if i < matches.len() => {
+                (i as i32 + dir).rem_euclid(matches.len() as i32) as usize
+            }
+            _ if dir < 0 => matches.len() - 1,
+            _ => 0,
+        };
+        self.find_current = Some(cur);
+        let (b0, b1) = matches[cur];
+        let src = &self.tabs[self.active].source;
+        let sel = (byte_to_char(src, b0), byte_to_char(src, b1));
+        self.source_selection = Some(sel);
+        self.pending_source_cursor = Some(sel);
+        if self.mode == Mode::Wysiwyg {
+            let approx = src[..b0].matches("\n\n").count();
+            let nblocks = self.tabs[self.active].doc.blocks.len();
+            if nblocks > 0 {
+                self.tabs[self.active].scroll_to_block = Some(approx.min(nblocks - 1));
+            }
+        }
+    }
+
+    /// 替换当前项（没有当前项先定位第一处），替换后停在下一处。
+    fn replace_current(&mut self) {
+        if self.find_text.is_empty() {
+            return;
+        }
+        if self.find_current.is_none() {
+            self.find_jump(1);
+            if self.find_current.is_none() {
+                return;
+            }
+        }
+        let idx = self.find_current.unwrap();
+        let opts = self.search_options();
+        let tab = &mut self.tabs[self.active];
+        match search::replace_at(&tab.source, &self.find_text, &self.replace_text, opts, idx) {
+            Ok((src, n)) if n > 0 => {
+                tab.set_source(src, true);
+                // 替换后匹配表已变：当前下标指向原下一处（钳制在 find_jump 处理）
+                self.find_current = Some(idx);
+                let total = self.find_matches().len();
+                if total == 0 {
+                    self.find_current = None;
+                } else {
+                    self.find_current = Some(idx.min(total - 1));
+                    let m = self.find_matches()[self.find_current.unwrap()];
+                    let src = &self.tabs[self.active].source;
+                    let sel = (byte_to_char(src, m.0), byte_to_char(src, m.1));
+                    self.source_selection = Some(sel);
+                    self.pending_source_cursor = Some(sel);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => self.status = e.lines().next().unwrap_or("").to_string(),
+        }
+    }
+
 }
 
 impl eframe::App for App {
@@ -3032,21 +3117,46 @@ impl eframe::App for App {
                 .show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(s.find);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.find_text).hint_text(s.search_ph),
+                        let find_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.find_text)
+                                .id(egui::Id::new("find-input"))
+                                .hint_text(s.search_ph),
                         );
+                        if self.find_focus_pending {
+                            find_resp.request_focus();
+                            self.find_focus_pending = false;
+                        }
+                        if find_resp.changed() {
+                            self.find_current = None;
+                        }
+                        // Enter 下一个 / Shift+Enter 上一个（查找框聚焦时）
+                        if find_resp.has_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        {
+                            let shift = ui.input(|i| i.modifiers.shift);
+                            self.find_jump(if shift { -1 } else { 1 });
+                        }
                         ui.label(s.replace);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.replace_text)
                                 .hint_text(s.replace_ph),
                         );
-                        ui.checkbox(&mut self.case_sensitive, s.case_sensitive);
-                        ui.checkbox(&mut self.search_whole_word, s.whole_word);
-                        ui.checkbox(&mut self.search_regex, s.regex);
+                        if ui.checkbox(&mut self.case_sensitive, s.case_sensitive).changed()
+                            || ui.checkbox(&mut self.search_whole_word, s.whole_word).changed()
+                            || ui.checkbox(&mut self.search_regex, s.regex).changed()
+                        {
+                            self.find_current = None;
+                        }
                         let opts = self.search_options();
+                        // 当前项/总数（匹配表走缓存，不每帧全文扫）
                         match search::count(&self.tabs[self.active].source, &self.find_text, opts) {
                             Ok(count) => {
-                                ui.label(format!("{count}"));
+                                let cur = self
+                                    .find_current
+                                    .filter(|i| *i < count)
+                                    .map(|i| i + 1)
+                                    .unwrap_or(0);
+                                ui.label(format!("{cur}/{count}"));
                             }
                             Err(e) => {
                                 ui.label(
@@ -3056,18 +3166,15 @@ impl eframe::App for App {
                                 );
                             }
                         }
+                        if ui.button("↑").clicked() {
+                            self.find_jump(-1);
+                        }
+                        if ui.button("↓").clicked() {
+                            self.find_jump(1);
+                        }
                         if ui.button(s.replace_one).clicked() && !self.find_text.is_empty() {
-                            let tab = &mut self.tabs[self.active];
-                            match search::replace_first(
-                                &tab.source,
-                                &self.find_text,
-                                &self.replace_text,
-                                opts,
-                            ) {
-                                Ok((src, n)) if n > 0 => tab.set_source(src, true),
-                                Ok(_) => {}
-                                Err(e) => self.status = e.lines().next().unwrap_or("").to_string(),
-                            }
+                            // 替换当前定位项，不再永远换第一处
+                            self.replace_current();
                         }
                         if ui.button(s.replace_all).clicked() && !self.find_text.is_empty() {
                             let tab = &mut self.tabs[self.active];
@@ -3079,6 +3186,7 @@ impl eframe::App for App {
                             ) {
                                 Ok((src, n)) if n > 0 => {
                                     tab.set_source(src, true);
+                                    self.find_current = None;
                                     self.status = format!("{n}");
                                 }
                                 Ok(_) => {}
