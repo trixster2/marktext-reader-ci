@@ -9,6 +9,7 @@ mod i18n;
 mod pandoc;
 mod pdf;
 mod prefs;
+mod reading;
 mod search;
 mod spell;
 mod themes;
@@ -642,6 +643,10 @@ struct App {
     ime_preedit: bool,
     /// 只读模式（Ctrl+Alt+R）
     read_only: bool,
+    /// 阅读态光标/选区（架构实验，见 reading.rs）
+    reading_cursor: Option<reading::ReadingCursor>,
+    /// 查找当前项在阅读态的位置 (块, 起字符, 止字符)
+    find_current_range: Option<(usize, usize, usize)>,
 }
 
 impl App {
@@ -732,6 +737,8 @@ impl App {
             frame_ms: 0.0,
             ime_preedit: false,
             read_only: false,
+            reading_cursor: None,
+            find_current_range: None,
         };
         for p in initial {
             if p.is_dir() {
@@ -1486,6 +1493,51 @@ fn append(job: &mut LayoutJob, text: &str, st: &InlineStyle) {
     let _ = st.bold;
 }
 
+/// 给 LayoutJob 的字符区间上背景色（选区/查找高亮）：按区间边界
+/// 切分 section，区间内的片段设 background。后写的区间覆盖先写的。
+fn apply_job_highlights(job: &mut LayoutJob, ranges: &[(usize, usize, Color32)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let text = job.text.clone();
+    let byte_ranges: Vec<(usize, usize, Color32)> = ranges
+        .iter()
+        .map(|&(a, b, c)| (char_to_byte(&text, a), char_to_byte(&text, b), c))
+        .collect();
+    let old = std::mem::take(&mut job.sections);
+    for sec in old {
+        let (s0, s1) = (sec.byte_range.start, sec.byte_range.end);
+        let mut points: Vec<usize> = vec![s0, s1];
+        for &(a, b, _) in &byte_ranges {
+            if a > s0 && a < s1 {
+                points.push(a);
+            }
+            if b > s0 && b < s1 {
+                points.push(b);
+            }
+        }
+        points.sort_unstable();
+        points.dedup();
+        for w in points.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if a == b {
+                continue;
+            }
+            let mut format = sec.format.clone();
+            for &(ra, rb, color) in &byte_ranges {
+                if a >= ra && b <= rb {
+                    format.background = color;
+                }
+            }
+            job.sections.push(egui::text::LayoutSection {
+                leading_space: if a == s0 { sec.leading_space } else { 0.0 },
+                byte_range: a..b,
+                format,
+            });
+        }
+    }
+}
+
 impl App {
     fn code_colors(&self) -> CodeColors {
         let p = self.pal();
@@ -1510,8 +1562,115 @@ impl App {
         }
     }
 
+    /// 渲染顶层段落/标题：阅读光标块支持点击落光标、拖选、选区/查找
+    /// 高亮与光标线，双击返回 true（进块编辑）；其余回退旧点击行为。
+    fn render_text_block(
+        &mut self,
+        ui: &mut egui::Ui,
+        mut job: LayoutJob,
+        block: &Block,
+        top_idx: Option<usize>,
+    ) -> bool {
+        let pal = self.pal();
+        let reading_idx = top_idx.filter(|_| reading::is_reading_block(block));
+        if let Some(idx) = reading_idx {
+            let mut ranges: Vec<(usize, usize, Color32)> = vec![];
+            // 查找高亮（全部匹配淡黄，当前项橙色）
+            if self.show_find && !self.find_text.is_empty() {
+                let plain = reading::text_inlines(block)
+                    .map(inlines_plain)
+                    .unwrap_or_default();
+                if let Ok(matches) =
+                    search::find_all(&plain, &self.find_text, self.search_options())
+                {
+                    for (b0, b1) in matches {
+                        ranges.push((
+                            byte_to_char(&plain, b0),
+                            byte_to_char(&plain, b1),
+                            Color32::from_rgba_unmultiplied(255, 213, 79, 110),
+                        ));
+                    }
+                }
+                if let Some((fb, fa, fb2)) = self.find_current_range {
+                    if fb == idx {
+                        ranges.push((
+                            fa,
+                            fb2,
+                            Color32::from_rgba_unmultiplied(255, 145, 0, 170),
+                        ));
+                    }
+                }
+            }
+            // 选区高亮
+            if let Some(sel) = self.reading_cursor.and_then(|c| c.selection()) {
+                let len = reading::block_char_len(block);
+                let a = if sel.0 .0 == idx {
+                    Some(sel.0 .1)
+                } else if sel.0 .0 < idx && idx < sel.1 .0 {
+                    Some(0)
+                } else {
+                    None
+                };
+                let b = if sel.1 .0 == idx {
+                    Some(sel.1 .1)
+                } else if idx < sel.1 .0 && sel.0 .0 <= idx {
+                    Some(len)
+                } else {
+                    None
+                };
+                if let (Some(a), Some(b)) = (a, b) {
+                    if a < b {
+                        ranges.push((a, b, pal.selection));
+                    }
+                }
+            }
+            apply_job_highlights(&mut job, &ranges);
+            job.wrap.max_width = ui.available_width();
+            let galley = ui.fonts(|f| f.layout_job(job));
+            let resp = ui.add(
+                egui::Label::new(galley.clone())
+                    .selectable(false)
+                    .sense(egui::Sense::click_and_drag()),
+            );
+            // 光标线
+            if let Some(cur) = self.reading_cursor {
+                if cur.block == idx {
+                    let rect = galley
+                        .pos_from_cursor(egui::text::CCursor::new(cur.offset))
+                        .translate(resp.rect.min.to_vec2());
+                    ui.painter().line_segment(
+                        [rect.left_top(), rect.left_bottom()],
+                        egui::Stroke::new(1.5_f32, pal.accent),
+                    );
+                }
+            }
+            if resp.double_clicked() {
+                return true;
+            }
+            if resp.drag_started() || resp.clicked() || resp.dragged() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let offset = galley.cursor_from_pos(pos - resp.rect.min).index;
+                    if resp.drag_started() || resp.clicked() {
+                        self.reading_cursor = Some(reading::ReadingCursor {
+                            block: idx,
+                            offset,
+                            anchor: Some((idx, offset)),
+                        });
+                    } else if let Some(cur) = &mut self.reading_cursor {
+                        cur.block = idx;
+                        cur.offset = offset;
+                    }
+                }
+            }
+            false
+        } else {
+            ui.add(egui::Label::new(job).sense(egui::Sense::click()).wrap())
+                .clicked()
+        }
+    }
+
     /// 渲染一个块（所见即所得视图）。返回是否被点击（进入块编辑）。
-    fn render_block(&mut self, ui: &mut egui::Ui, block: &Block, base_dir: Option<&Path>) -> bool {
+    fn render_block(&mut self, ui: &mut egui::Ui, block: &Block, base_dir: Option<&Path>, top_idx: Option<usize>) -> bool {
         let s = strings(self.lang);
         let pal = self.pal();
         let fs = self.font_size;
@@ -1548,9 +1707,7 @@ impl App {
                         None
                     },
                 );
-                clicked = ui
-                    .add(egui::Label::new(job).sense(egui::Sense::click()))
-                    .clicked();
+                clicked = self.render_text_block(ui, job, block, top_idx);
                 if *level <= 2 {
                     ui.separator();
                 }
@@ -1569,9 +1726,7 @@ impl App {
                         None
                     },
                 );
-                clicked = ui
-                    .add(egui::Label::new(job).sense(egui::Sense::click()).wrap())
-                    .clicked();
+                clicked = self.render_text_block(ui, job, block, top_idx);
                 for i in inlines {
                     if let Inline::Image { dest, alt, .. } = i {
                         self.render_image(ui, dest, &inlines_plain(alt), base_dir);
@@ -1661,7 +1816,7 @@ impl App {
                     ui.painter().rect_filled(rect, 1.0, pal.accent);
                     ui.vertical(|ui| {
                         for b in inner {
-                            self.render_block(ui, b, base_dir);
+                            self.render_block(ui, b, base_dir, None);
                         }
                     });
                 });
@@ -1681,7 +1836,7 @@ impl App {
                     .show(ui, |ui| {
                         ui.label(RichText::new(kind).strong().color(color));
                         for b in children {
-                            self.render_block(ui, b, base_dir);
+                            self.render_block(ui, b, base_dir, None);
                         }
                     });
             }
@@ -1704,7 +1859,7 @@ impl App {
                         }
                         ui.vertical(|ui| {
                             for b in &item.blocks {
-                                self.render_block(ui, b, base_dir);
+                                self.render_block(ui, b, base_dir, None);
                             }
                         });
                     });
@@ -2225,6 +2380,7 @@ impl App {
         };
         self.block_edit_text = trim_trailing_newlines(&single.to_markdown()).to_string();
         self.block_selection = None;
+        self.reading_cursor = None;
         self.editing_block = Some(idx);
         self.block_focus_pending = true;
     }
@@ -2273,10 +2429,214 @@ impl App {
         }
     }
 
+    /// 阅读态结构编辑落盘：换块表 -> 整篇序列化 -> set_source（记撤销）。
+    fn apply_reading_blocks(
+        &mut self,
+        blocks: Vec<Block>,
+        cursor: reading::ReadingCursor,
+    ) {
+        self.flush_parse();
+        let tab = &mut self.tabs[self.active];
+        let mut doc = tab.doc.clone();
+        doc.blocks = blocks;
+        let src = doc.to_markdown();
+        tab.set_source(src, true);
+        self.reading_cursor = Some(cursor);
+        self.tabs[self.active].scroll_to_block = Some(cursor.block);
+    }
+
+    /// 阅读态选区格式化（Ctrl+B/I/~~）：逐阅读块包选区片段，
+    /// 跨块选区每块各包一段。返回是否已处理。
+    fn wrap_reading_selection(&mut self, before: &str) -> bool {
+        if self.mode != Mode::Wysiwyg || self.editing_block.is_some() || self.read_only {
+            return false;
+        }
+        let Some(cur) = self.reading_cursor else {
+            return false;
+        };
+        let Some(sel) = cur.selection() else {
+            return false;
+        };
+        let kind = match before {
+            "**" => reading::WrapKind::Bold,
+            "*" => reading::WrapKind::Italic,
+            "~~" => reading::WrapKind::Strike,
+            _ => return false,
+        };
+        self.flush_parse();
+        let mut blocks = self.tabs[self.active].doc.blocks.clone();
+        for i in sel.0 .0..=sel.1 .0.min(blocks.len().saturating_sub(1)) {
+            if !reading::is_reading_block(&blocks[i]) {
+                continue;
+            }
+            let len = reading::block_char_len(&blocks[i]);
+            let a = if i == sel.0 .0 { sel.0 .1 } else { 0 };
+            let b = if i == sel.1 .0 { sel.1 .1 } else { len };
+            if a < b {
+                blocks[i] = reading::wrap_block_selection(&blocks[i], a, b, kind);
+            }
+        }
+        self.apply_reading_blocks(blocks, cur);
+        true
+    }
+
+    /// 阅读态键盘：方向键跨块、Shift 扩展选区、Enter 分块、
+    /// 块首退格合并（块内退格删字、选区退格删选区）。
+    /// 只在阅读光标存在且无编辑框聚焦时消费事件。
+    fn handle_reading_keys(&mut self, ctx: &egui::Context, editor_focused: bool) {
+        if self.mode != Mode::Wysiwyg
+            || self.editing_block.is_some()
+            || !editor_focused
+            || self.command_open
+        {
+            return;
+        }
+        let Some(mut cur) = self.reading_cursor else {
+            return;
+        };
+        // 光标失效（切标签/外部改动后块数变化）直接清掉
+        if cur.block >= self.tabs[self.active].doc.blocks.len() {
+            self.reading_cursor = None;
+            return;
+        }
+        #[derive(Clone, Copy)]
+        enum Act {
+            Move(reading::Move, bool),
+            Enter,
+            Backspace,
+        }
+        let mut acts: Vec<Act> = vec![];
+        ctx.input_mut(|i| {
+            i.events.retain(|ev| {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = ev
+                {
+                    if modifiers.ctrl || modifiers.alt || modifiers.command {
+                        return true;
+                    }
+                    let act = match key {
+                        egui::Key::ArrowLeft => {
+                            Some(Act::Move(reading::Move::Left, modifiers.shift))
+                        }
+                        egui::Key::ArrowRight => {
+                            Some(Act::Move(reading::Move::Right, modifiers.shift))
+                        }
+                        egui::Key::ArrowUp => {
+                            Some(Act::Move(reading::Move::Up, modifiers.shift))
+                        }
+                        egui::Key::ArrowDown => {
+                            Some(Act::Move(reading::Move::Down, modifiers.shift))
+                        }
+                        egui::Key::Home => {
+                            Some(Act::Move(reading::Move::Home, modifiers.shift))
+                        }
+                        egui::Key::End => {
+                            Some(Act::Move(reading::Move::End, modifiers.shift))
+                        }
+                        egui::Key::Enter if !modifiers.shift => Some(Act::Enter),
+                        egui::Key::Backspace => Some(Act::Backspace),
+                        _ => None,
+                    };
+                    if let Some(a) = act {
+                        acts.push(a);
+                        return false;
+                    }
+                }
+                true
+            });
+        });
+        for act in acts {
+            let blocks = self.tabs[self.active].doc.blocks.clone();
+            match act {
+                Act::Move(mv, extend) => {
+                    cur = reading::move_cursor(&blocks, cur, mv, extend);
+                    self.reading_cursor = Some(cur);
+                    self.tabs[self.active].scroll_to_block = Some(cur.block);
+                }
+                Act::Enter => {
+                    if self.read_only || self.ime_preedit {
+                        continue;
+                    }
+                    if let Some((new_blocks, new_cur)) = reading::split_block(&blocks, cur) {
+                        self.apply_reading_blocks(new_blocks, new_cur);
+                        cur = new_cur;
+                    }
+                }
+                Act::Backspace => {
+                    if self.read_only || self.ime_preedit {
+                        continue;
+                    }
+                    if let Some(sel) = cur.selection() {
+                        // 删选区：逐块切掉选中片段，整块选中变空段落
+                        let mut new_blocks = blocks.clone();
+                        for i in sel.0 .0..=sel.1 .0.min(new_blocks.len().saturating_sub(1)) {
+                            let Some(inlines) = reading::text_inlines(&new_blocks[i]) else {
+                                continue;
+                            };
+                            let len = reading::block_char_len(&new_blocks[i]);
+                            let a = if i == sel.0 .0 { sel.0 .1 } else { 0 };
+                            let b = if i == sel.1 .0 { sel.1 .1 } else { len };
+                            let (left, rest) = reading::split_inlines(inlines, a);
+                            let (_, right) = reading::split_inlines(&rest, b - a);
+                            let mut kept = left;
+                            kept.extend(right);
+                            new_blocks[i] = match &new_blocks[i] {
+                                Block::Heading { level, .. } => Block::Heading {
+                                    level: *level,
+                                    inlines: kept,
+                                },
+                                _ => Block::Paragraph(kept),
+                            };
+                        }
+                        let new_cur = reading::ReadingCursor::new(sel.0 .0, sel.0 .1);
+                        self.apply_reading_blocks(new_blocks, new_cur);
+                        cur = new_cur;
+                    } else if cur.offset == 0 {
+                        if let Some((new_blocks, new_cur)) =
+                            reading::merge_with_prev(&blocks, cur)
+                        {
+                            self.apply_reading_blocks(new_blocks, new_cur);
+                            cur = new_cur;
+                        }
+                    } else {
+                        // 块内退格删前一字
+                        let Some(inlines) = reading::text_inlines(&blocks[cur.block]) else {
+                            continue;
+                        };
+                        let (left, rest) =
+                            reading::split_inlines(inlines, cur.offset - 1);
+                        let (_, right) = reading::split_inlines(&rest, 1);
+                        let mut kept = left;
+                        kept.extend(right);
+                        let mut new_blocks = blocks.clone();
+                        new_blocks[cur.block] = match &new_blocks[cur.block] {
+                            Block::Heading { level, .. } => Block::Heading {
+                                level: *level,
+                                inlines: kept,
+                            },
+                            _ => Block::Paragraph(kept),
+                        };
+                        let new_cur =
+                            reading::ReadingCursor::new(cur.block, cur.offset - 1);
+                        self.apply_reading_blocks(new_blocks, new_cur);
+                        cur = new_cur;
+                    }
+                }
+            }
+        }
+    }
+
     /// 格式作用于选区：块编辑时包块内选区，源码模式包源码选区；
     /// 无选区在光标处插入标记对；所见即所得未编辑时进源码模式定位文末。
     /// 绝不再往文末追加模板（旧版 wrap_selection 的误改来源）。
     fn wrap_selection(&mut self, before: &str, after: &str) {
+        if self.wrap_reading_selection(before) {
+            return;
+        }
         if self.editing_block.is_some() {
             let (a, b) = self
                 .block_selection
@@ -2447,10 +2807,42 @@ impl App {
         self.source_selection = Some(sel);
         self.pending_source_cursor = Some(sel);
         if self.mode == Mode::Wysiwyg {
-            let approx = src[..b0].matches("\n\n").count();
-            let nblocks = self.tabs[self.active].doc.blocks.len();
-            if nblocks > 0 {
-                self.tabs[self.active].scroll_to_block = Some(approx.min(nblocks - 1));
+            // 非正则/非全词时用 AST 纯文本匹配精确定位到块+字符区间，
+            // 阅读态高亮当前项并落光标；正则/全词退回空行估算块。
+            let exact = if !self.search_regex && !self.search_whole_word {
+                self.tabs[self.active]
+                    .doc
+                    .search_matches(&self.find_text, self.case_sensitive)
+                    .get(cur)
+                    .map(|m| {
+                        let plain = reader_core::model::block_plain(
+                            &self.tabs[self.active].doc.blocks[m.block_index],
+                        );
+                        (
+                            m.block_index,
+                            byte_to_char(&plain, m.start),
+                            byte_to_char(&plain, m.end),
+                        )
+                    })
+            } else {
+                None
+            };
+            if let Some((blk, a, b)) = exact {
+                self.find_current_range = Some((blk, a, b));
+                self.reading_cursor = Some(reading::ReadingCursor {
+                    block: blk,
+                    offset: b,
+                    anchor: Some((blk, a)),
+                });
+                self.tabs[self.active].scroll_to_block = Some(blk);
+            } else {
+                self.find_current_range = None;
+                let approx = src[..b0].matches("\n\n").count();
+                let nblocks = self.tabs[self.active].doc.blocks.len();
+                if nblocks > 0 {
+                    self.tabs[self.active].scroll_to_block =
+                        Some(approx.min(nblocks - 1));
+                }
             }
         }
     }
@@ -2707,6 +3099,7 @@ impl eframe::App for App {
                 self.command_open = false;
             }
         }
+        self.handle_reading_keys(ctx, editor_focused);
         for action in actions {
             use KeyAction::*;
             // 全局类：任何焦点下都生效
@@ -4075,7 +4468,7 @@ impl eframe::App for App {
                                             ui.set_opacity(0.35);
                                         }
                                         let clicked =
-                                            self.render_block(ui, &block, base_dir.as_deref());
+                                            self.render_block(ui, &block, base_dir.as_deref(), Some(i));
                                         if dim {
                                             ui.set_opacity(1.0);
                                         }
@@ -4109,7 +4502,7 @@ impl eframe::App for App {
                                         );
                                         ui.vertical(|ui| {
                                             for b in &f.children {
-                                                self.render_block(ui, b, base_dir.as_deref());
+                                                self.render_block(ui, b, base_dir.as_deref(), None);
                                             }
                                         });
                                     });
