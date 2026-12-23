@@ -1892,7 +1892,9 @@ impl eframe::App for App {
         let s = strings(self.lang);
         // 主题 + Fluent 2 设计 token（间距/字阶/控件/状态，见 design.rs）
         design::apply(ctx, pal);
-        ctx.set_pixels_per_point(1.0);
+        // DPI：尊重系统缩放（125/150/200%），不再每帧写死 1.0。
+        // eframe/winit 按显示器 scale factor 给 pixels_per_point
+        // （egui-winit: zoom_factor(默认1.0) * window.scale_factor()）。
 
         // 退出保护：有 dirty 标签时拦截窗口关闭，弹保存/不保存/取消（BUG05）
         if ctx.input(|i| i.viewport().close_requested())
