@@ -348,6 +348,29 @@ fn apply_pending_cursor(
     ui.scroll_to_rect(rect, Some(egui::Align::Center));
 }
 
+/// 块高估算（虚拟化占位）：按 Markdown 文本量估行数。
+/// 实测高度渲染后回填缓存，估算只用于未渲染过的块。
+fn estimate_block_height(block: &Block, content_w: f32, font_size: f32) -> f32 {
+    let single = Document {
+        blocks: vec![block.clone()],
+        front_matter: None,
+        footnotes: vec![],
+    };
+    let text = single.to_markdown();
+    let chars = text.chars().count().max(1) as f32;
+    // 中文约 1 字宽 = font_size，英文约 0.55；取 0.8 折中
+    let per_line = (content_w / (font_size * 0.8)).max(8.0);
+    let hard_lines = text.lines().count().max(1) as f32;
+    let lines = (chars / per_line).ceil().max(hard_lines);
+    (lines * font_size * 1.5 + 8.0).max(font_size * 1.5)
+}
+
+/// 块矩形是否在可见区（含 overscan 预渲染边距）内。
+fn block_visible(block_top: f32, height: f32, clip_top: f32, clip_bottom: f32) -> bool {
+    const OVERSCAN: f32 = 800.0;
+    block_top + height >= clip_top - OVERSCAN && block_top <= clip_bottom + OVERSCAN
+}
+
 /// 快捷键动作（对照原版 keybindingsWindows.ts 语义）。
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum KeyAction {
@@ -486,7 +509,7 @@ struct App {
     spell_lang: String,
     spell: spell::SpellChecker,
     show_spell_panel: bool,
-    spell_cache: Option<(u64, Vec<(String, usize)>)>,
+    spell_cache: Option<((usize, u64), Vec<(String, usize)>)>,
     show_pandoc: bool,
     pandoc_path: String,
     pandoc_detected: Option<Option<(PathBuf, String)>>, // None=未检测
@@ -540,6 +563,15 @@ struct App {
     folder_search_pending_since: Option<Instant>,
     /// 源码打字防抖解析：停顿后才全文 parse
     pending_parse_since: Option<Instant>,
+    /// 块高缓存（虚拟化）：(标签, rev, 宽度x10, 字号x10, 每块高度)
+    /// 可见块实测回填，不可见块用估算高度占位，不渲染不克隆。
+    block_heights: Option<(usize, u64, u32, u32, Vec<f32>)>,
+    /// 上一帧 update 耗时 ms（状态栏显示，真机延迟证据）
+    frame_ms: f32,
+    /// IME 拼音组字中（preedit 非空）：Esc/自动保存保护
+    ime_preedit: bool,
+    /// 只读模式（Ctrl+Alt+R）
+    read_only: bool,
 }
 
 impl App {
@@ -626,6 +658,10 @@ impl App {
             command_files_stale: true,
             folder_search_pending_since: None,
             pending_parse_since: None,
+            block_heights: None,
+            frame_ms: 0.0,
+            ime_preedit: false,
+            read_only: false,
         };
         for p in initial {
             if p.is_dir() {
@@ -2317,6 +2353,7 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let frame_start = Instant::now();
         self.frames += 1;
         if let Some(path) = self.screenshot_path.clone() {
             if self.frames == 30 {
@@ -2894,10 +2931,11 @@ impl eframe::App for App {
                         s.reading
                     });
                     if self.spell_enabled {
-                        let hash = source_hash(&tab.source);
-                        if self.spell_cache.as_ref().map(|(h, _)| *h) != Some(hash) {
+                        // rev 作缓存键，不每帧全文哈希
+                        let key = (self.active, tab.rev);
+                        if self.spell_cache.as_ref().map(|(h, _)| *h) != Some(key) {
                             let found = self.spell.check_text(&tab.source);
-                            self.spell_cache = Some((hash, found));
+                            self.spell_cache = Some((key, found));
                         }
                         let bad: usize = self
                             .spell_cache
@@ -2923,6 +2961,12 @@ impl eframe::App for App {
                             self.show_spell_panel = true;
                         }
                     }
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("{:.1}ms", self.frame_ms))
+                            .small()
+                            .color(pal.muted),
+                    );
                     ui.label(RichText::new(s.click_to_edit).small().color(pal.muted));
                     if let Some(p) = &tab.path {
                         ui.separator();
@@ -3259,7 +3303,7 @@ impl eframe::App for App {
         // 拼写检查面板：拼错词 + 建议（点击替换全文）+ 加入自定义词典
         if self.show_spell_panel {
             let mut open = true;
-            let hash = source_hash(&self.tabs[self.active].source);
+            let hash = (self.active, self.tabs[self.active].rev);
             if self.spell_cache.as_ref().map(|(h, _)| *h) != Some(hash) {
                 let found = self
                     .spell
@@ -3651,17 +3695,41 @@ impl eframe::App for App {
                     });
                     return;
                 }
-                // 所见即所得：渲染块，点击块进入块编辑；专注模式只亮当前块；
-                // 打字机模式给上下留白让当前块居中。
-                let blocks = self.tabs[self.active].doc.blocks.clone();
+                // 所见即所得（虚拟化）：只渲染可见区±800px 的块，
+                // 不可见块用缓存/估算高度占位；不再每帧克隆全部块。
                 let scroll_target = self.tabs[self.active].scroll_to_block.take();
                 let editing = self.editing_block;
+                let avail = ui.available_width();
+                let content_w = (avail - design::SPACE_XXL * 2.0)
+                    .max(200.0)
+                    .min(self.max_width);
+                // 块高缓存失效检查（标签/rev/宽度/字号）
+                {
+                    let tab = &self.tabs[self.active];
+                    let key = (
+                        self.active,
+                        tab.rev,
+                        (content_w * 10.0) as u32,
+                        (self.font_size * 10.0) as u32,
+                    );
+                    let stale = match &self.block_heights {
+                        Some((a, r, w, f, hs)) => {
+                            (*a, *r, *w, *f) != key || hs.len() != tab.doc.blocks.len()
+                        }
+                        None => true,
+                    };
+                    if stale {
+                        let hs: Vec<f32> = tab
+                            .doc
+                            .blocks
+                            .iter()
+                            .map(|b| estimate_block_height(b, content_w, self.font_size))
+                            .collect();
+                        self.block_heights = Some((key.0, key.1, key.2, key.3, hs));
+                    }
+                }
+                let nblocks = self.tabs[self.active].doc.blocks.len();
                 ScrollArea::vertical().show(ui, |ui| {
-                    let avail = ui.available_width();
-                    // 页面边距下限 24（Fluent XXL）：窄窗口正文不贴边
-                    let content_w = (avail - design::SPACE_XXL * 2.0)
-                        .max(200.0)
-                        .min(self.max_width);
                     let pad = ((avail - content_w) / 2.0).max(design::SPACE_XXL);
                     if self.typewriter {
                         ui.add_space(ui.available_height() * 0.35);
@@ -3670,11 +3738,12 @@ impl eframe::App for App {
                         ui.add_space(pad);
                         ui.vertical(|ui| {
                             ui.set_width(content_w);
-                            for (i, block) in blocks.iter().enumerate() {
-                                let (is_heading, level) = match block {
-                                    Block::Heading { level, .. } => (true, *level),
-                                    _ => (false, 0),
-                                };
+                            for i in 0..nblocks {
+                                let (is_heading, level) =
+                                    match &self.tabs[self.active].doc.blocks[i] {
+                                        Block::Heading { level, .. } => (true, *level),
+                                        _ => (false, 0),
+                                    };
                                 ui.add_space(design::block_top_gap(is_heading, level, i == 0));
                                 if Some(i) == scroll_target {
                                     ui.scroll_to_cursor(Some(egui::Align::TOP));
@@ -3723,17 +3792,43 @@ impl eframe::App for App {
                                         );
                                     });
                                 } else {
-                                    let dim = self.focus_mode && editing.is_some();
-                                    if dim {
-                                        ui.set_opacity(0.35);
-                                    }
-                                    let clicked = self.render_block(ui, block, base_dir.as_deref());
-                                    if dim {
-                                        ui.set_opacity(1.0);
-                                    }
-                                    if clicked {
-                                        self.flush_parse();
-                                        self.start_block_edit(i);
+                                    let h = self
+                                        .block_heights
+                                        .as_ref()
+                                        .and_then(|(_, _, _, _, hs)| hs.get(i).copied())
+                                        .unwrap_or(40.0);
+                                    let top = ui.cursor().top();
+                                    let clip = ui.clip_rect();
+                                    if block_visible(top, h, clip.top(), clip.bottom())
+                                        || Some(i) == scroll_target
+                                    {
+                                        // 只克隆可见块（借用冲突），不可见零克隆
+                                        let block =
+                                            self.tabs[self.active].doc.blocks[i].clone();
+                                        let dim = self.focus_mode && editing.is_some();
+                                        if dim {
+                                            ui.set_opacity(0.35);
+                                        }
+                                        let clicked =
+                                            self.render_block(ui, &block, base_dir.as_deref());
+                                        if dim {
+                                            ui.set_opacity(1.0);
+                                        }
+                                        // 实测高度回填缓存
+                                        let measured = (ui.cursor().top() - top).max(1.0);
+                                        if let Some((_, _, _, _, hs)) =
+                                            &mut self.block_heights
+                                        {
+                                            if let Some(slot) = hs.get_mut(i) {
+                                                *slot = measured;
+                                            }
+                                        }
+                                        if clicked && !self.read_only {
+                                            self.flush_parse();
+                                            self.start_block_edit(i);
+                                        }
+                                    } else {
+                                        ui.allocate_space(egui::vec2(content_w, h));
                                     }
                                 }
                                 ui.add_space(design::block_bottom_gap(is_heading, self.font_size));
@@ -3762,6 +3857,7 @@ impl eframe::App for App {
                     });
                 });
             });
+        self.frame_ms = frame_start.elapsed().as_secs_f32() * 1000.0;
     }
 }
 
@@ -3770,13 +3866,6 @@ fn panel_frame(pal: Palette, h: i8, v: i8) -> egui::Frame {
     egui::Frame::NONE
         .fill(pal.panel)
         .inner_margin(egui::Margin::symmetric(h, v))
-}
-
-fn source_hash(src: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    src.hash(&mut h);
-    h.finish()
 }
 
 fn install_cjk_font(ctx: &egui::Context) {
@@ -4155,6 +4244,21 @@ mod data_protection_tests {
         // 无 Ctrl 不触发、Alt 组合不认
         assert_eq!(key_action(false, false, false, S), None);
         assert_eq!(key_action(true, false, true, S), None);
+    }
+
+    #[test]
+    fn block_virtualization_estimate_and_visibility() {
+        let doc = reader_core::parse("## 标题\n\n短段。\n\n");
+        let h = estimate_block_height(&doc.blocks[1], 700.0, 16.0);
+        assert!(h >= 24.0 && h < 80.0, "{h}");
+        // 长段估高大于短段
+        let long = reader_core::parse(&"长".repeat(2000));
+        assert!(estimate_block_height(&long.blocks[0], 700.0, 16.0) > h * 3.0);
+        // 可见判定含 overscan
+        assert!(block_visible(0.0, 50.0, 0.0, 800.0));
+        assert!(block_visible(1500.0, 50.0, 0.0, 800.0)); // overscan 内
+        assert!(!block_visible(5000.0, 50.0, 0.0, 800.0));
+        assert!(!block_visible(-5000.0, 50.0, 0.0, 800.0));
     }
 
     #[test]
