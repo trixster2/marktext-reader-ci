@@ -348,6 +348,95 @@ fn apply_pending_cursor(
     ui.scroll_to_rect(rect, Some(egui::Align::Center));
 }
 
+/// 快捷键动作（对照原版 keybindingsWindows.ts 语义）。
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum KeyAction {
+    Save,
+    SaveAs,
+    OpenFile,
+    OpenFolder,
+    NewTab,
+    NewWindow,
+    CloseTab,
+    NextTab,
+    PrevTab,
+    ToggleSource,
+    ToggleSidebar,
+    ToggleToc,
+    Bold,
+    Italic,
+    Underline,
+    InlineCode,
+    BulletList,
+    OrderedList,
+    QuoteBlock,
+    CodeFence,
+    Undo,
+    Redo,
+    Find,
+    Replace,
+    FindInFolder,
+    FindNext,
+    FindPrev,
+    CommandPalette,
+    Preferences,
+    Quit,
+    Typewriter,
+    FocusMode,
+    BlockApplyNext,
+}
+
+/// 修饰键必须精确匹配：Ctrl+Shift+S 是另存为、绝不误触发保存；
+/// Ctrl+Shift+Z 是重做、不是撤销。alt 组合只认原版已定义的少数。
+fn key_action(ctrl: bool, shift: bool, alt: bool, key: egui::Key) -> Option<KeyAction> {
+    use egui::Key::*;
+    if alt {
+        return None;
+    }
+    if !ctrl {
+        return match (shift, key) {
+            (false, F3) => Some(KeyAction::FindNext),
+            (true, F3) => Some(KeyAction::FindPrev),
+            _ => None,
+        };
+    }
+    Some(match (shift, key) {
+        (false, S) => KeyAction::Save,
+        (true, S) => KeyAction::SaveAs,
+        (false, O) => KeyAction::OpenFile,
+        (true, O) => KeyAction::OpenFolder,
+        (false, T) => KeyAction::NewTab,
+        (false, N) => KeyAction::NewWindow,
+        (false, W) => KeyAction::CloseTab,
+        (false, Tab) => KeyAction::NextTab,
+        (true, Tab) => KeyAction::PrevTab,
+        (false, E) => KeyAction::ToggleSource,
+        (false, J) => KeyAction::ToggleSidebar,
+        (true, J) => KeyAction::FocusMode,
+        (false, K) => KeyAction::ToggleToc,
+        (true, K) => KeyAction::CodeFence,
+        (false, B) => KeyAction::Bold,
+        (false, I) => KeyAction::Italic,
+        (false, U) => KeyAction::Underline,
+        (false, Backtick) => KeyAction::InlineCode,
+        (false, H) => KeyAction::BulletList,
+        (false, G) => KeyAction::OrderedList,
+        (true, G) => KeyAction::Typewriter,
+        (true, Q) => KeyAction::QuoteBlock,
+        (false, Q) => KeyAction::Quit,
+        (false, Z) => KeyAction::Undo,
+        (true, Z) => KeyAction::Redo,
+        (false, Y) => KeyAction::Redo,
+        (false, F) => KeyAction::Find,
+        (true, F) => KeyAction::FindInFolder,
+        (false, R) => KeyAction::Replace,
+        (false, P) => KeyAction::CommandPalette,
+        (false, Comma) => KeyAction::Preferences,
+        (false, Enter) => KeyAction::BlockApplyNext,
+        _ => return None,
+    })
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum SideTab {
     Files,
@@ -2234,47 +2323,203 @@ impl eframe::App for App {
             }
         }
 
-        // 快捷键
-        let (ctrl_s, ctrl_f, ctrl_p, ctrl_n, ctrl_o, ctrl_z, ctrl_y) = ctx.input(|i| {
-            let m = i.modifiers;
-            (
-                m.ctrl && i.key_pressed(egui::Key::S),
-                m.ctrl && i.key_pressed(egui::Key::F),
-                m.ctrl && i.key_pressed(egui::Key::P),
-                m.ctrl && i.key_pressed(egui::Key::N),
-                m.ctrl && i.key_pressed(egui::Key::O),
-                m.ctrl && i.key_pressed(egui::Key::Z),
-                m.ctrl && i.key_pressed(egui::Key::Y),
-            )
+        // 快捷键：修饰键精确匹配（见 key_action）；输入框聚焦时只放行
+        // 全局类（保存/查找/命令面板等），Ctrl+N/T/W/B 等不穿透查找框。
+        // 源码/块编辑框聚焦时编辑类快捷键正常工作，撤销交给编辑框内部。
+        let focused = ctx.memory(|m| m.focused());
+        let editor_focused = focused.is_none()
+            || focused == Some(egui::Id::new("source-editor"))
+            || focused == Some(egui::Id::new("block-editor"));
+        let mut actions: Vec<KeyAction> = vec![];
+        let mut esc_pressed = false;
+        ctx.input_mut(|i| {
+            i.events.retain(|ev| {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } = ev
+                {
+                    if *key == egui::Key::Escape
+                        && !modifiers.ctrl
+                        && !modifiers.shift
+                        && !modifiers.alt
+                        && (self.editing_block.is_some() && editor_focused
+                            || self.show_find
+                            || self.command_open)
+                    {
+                        esc_pressed = true;
+                        return false; // 消费掉，不让编辑框/窗口再处理
+                    }
+                    let ctrl = modifiers.ctrl || modifiers.command;
+                    if let Some(a) = key_action(ctrl, modifiers.shift, modifiers.alt, *key) {
+                        let global = matches!(
+                            a,
+                            KeyAction::Save
+                                | KeyAction::SaveAs
+                                | KeyAction::Find
+                                | KeyAction::Replace
+                                | KeyAction::FindInFolder
+                                | KeyAction::CommandPalette
+                                | KeyAction::Preferences
+                        );
+                        // 撤销/重做在编辑框聚焦时留给编辑框内部，不消费
+                        let editor_undo = matches!(a, KeyAction::Undo | KeyAction::Redo)
+                            && focused.is_some();
+                        if (global || editor_focused) && !editor_undo {
+                            actions.push(a);
+                            return false; // 已处理：不让 TextEdit 再插换行/移焦点
+                        }
+                    }
+                }
+                true
+            });
         });
-        if ctrl_s {
-            self.save_active();
-        }
-        if ctrl_f {
-            self.show_find = !self.show_find;
-        }
-        if ctrl_p {
-            self.command_open = !self.command_open;
-        }
-        if ctrl_n {
-            self.tabs.push(Tab::new(None, String::new()));
-            self.active = self.tabs.len() - 1;
-            self.editing_block = None;
-        }
-        if ctrl_o {
-            if let Some(p) = rfd::FileDialog::new()
-                .add_filter("Markdown", &["md", "markdown", "txt"])
-                .pick_file()
-            {
-                self.open_file(p);
+        if esc_pressed {
+            if self.editing_block.is_some() && editor_focused {
+                self.editing_block = None; // Esc 取消块编辑
+            } else if self.show_find {
+                self.show_find = false;
+            } else if self.command_open {
+                self.command_open = false;
             }
         }
-        if !ctx.wants_keyboard_input() {
-            if ctrl_z {
-                self.undo_active();
+        for action in actions {
+            use KeyAction::*;
+            // 全局类：任何焦点下都生效
+            let global = matches!(
+                action,
+                Save | SaveAs | Find | Replace | FindInFolder | CommandPalette | Preferences
+            );
+            if !global && !editor_focused {
+                continue;
             }
-            if ctrl_y {
-                self.redo_active();
+            match action {
+                Save => {
+                    self.flush_parse();
+                    self.save_active();
+                }
+                SaveAs => {
+                    self.flush_parse();
+                    self.save_as_active();
+                }
+                OpenFile => {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("Markdown", &["md", "markdown", "txt"])
+                        .pick_file()
+                    {
+                        self.open_file(p);
+                    }
+                }
+                OpenFolder => {
+                    if let Some(p) = rfd::FileDialog::new().pick_folder() {
+                        self.open_folder(p);
+                    }
+                }
+                NewTab => {
+                    self.tabs.push(Tab::new(None, String::new()));
+                    self.active = self.tabs.len() - 1;
+                    self.editing_block = None;
+                }
+                NewWindow => {
+                    // 原版 Ctrl+N=新窗口：起新进程；失败退回新标签并明示
+                    let spawned = std::env::current_exe()
+                        .and_then(|exe| std::process::Command::new(exe).spawn());
+                    if spawned.is_err() {
+                        self.tabs.push(Tab::new(None, String::new()));
+                        self.active = self.tabs.len() - 1;
+                        self.status = if self.lang == Lang::Zh {
+                            "新窗口启动失败，已开新标签".into()
+                        } else {
+                            "New window failed; opened a tab".into()
+                        };
+                    }
+                }
+                CloseTab => self.request_close(self.active),
+                NextTab => {
+                    if !self.tabs.is_empty() {
+                        self.active = (self.active + 1) % self.tabs.len();
+                        self.editing_block = None;
+                    }
+                }
+                PrevTab => {
+                    if !self.tabs.is_empty() {
+                        self.active = (self.active + self.tabs.len() - 1) % self.tabs.len();
+                        self.editing_block = None;
+                    }
+                }
+                ToggleSource => {
+                    self.flush_parse();
+                    self.mode = if self.mode == Mode::Source {
+                        Mode::Wysiwyg
+                    } else {
+                        Mode::Source
+                    };
+                    self.editing_block = None;
+                }
+                ToggleSidebar => self.show_sidebar = !self.show_sidebar,
+                ToggleToc => {
+                    if self.show_sidebar && self.side_tab == SideTab::Toc {
+                        self.show_sidebar = false;
+                    } else {
+                        self.show_sidebar = true;
+                        self.side_tab = SideTab::Toc;
+                    }
+                }
+                Bold => self.wrap_selection("**", "**"),
+                Italic => self.wrap_selection("*", "*"),
+                Underline => self.wrap_selection("<u>", "</u>"),
+                InlineCode => self.wrap_selection("`", "`"),
+                BulletList => self.prefix_selection("- "),
+                OrderedList => self.prefix_selection("1. "),
+                QuoteBlock => self.prefix_selection("> "),
+                CodeFence => self.wrap_selection("```\n", "\n```"),
+                Undo => {
+                    // 编辑框聚焦时撤销归编辑框内部（egui TextEdit），不双轨
+                    if focused.is_none() {
+                        self.undo_active();
+                    }
+                }
+                Redo => {
+                    if focused.is_none() {
+                        self.redo_active();
+                    }
+                }
+                Find | Replace => {
+                    self.show_find = true;
+                    self.find_focus_pending = true;
+                }
+                FindInFolder => {
+                    self.show_sidebar = true;
+                    self.side_tab = SideTab::Search;
+                }
+                FindNext => {
+                    if self.show_find {
+                        self.find_jump(1);
+                    }
+                }
+                FindPrev => {
+                    if self.show_find {
+                        self.find_jump(-1);
+                    }
+                }
+                CommandPalette => {
+                    self.command_open = !self.command_open;
+                    if self.command_open {
+                        self.command_files_stale = true;
+                    }
+                }
+                Preferences => self.show_settings = true,
+                Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Typewriter => self.typewriter = !self.typewriter,
+                FocusMode => self.focus_mode = !self.focus_mode,
+                BlockApplyNext => {
+                    if self.editing_block.is_some() {
+                        self.apply_block_edit_advance(true);
+                    }
+                }
             }
         }
 
@@ -3746,6 +3991,33 @@ mod data_protection_tests {
         assert_eq!(out, "甲\n- 乙\n丙");
         let (out, _, _) = prefix_lines("甲\n- 乙\n丙", 2, 5, "- ");
         assert_eq!(out, "甲\n乙\n丙");
+    }
+
+    #[test]
+    fn key_action_exact_modifiers_no_shift_misfire() {
+        use egui::Key::*;
+        assert_eq!(key_action(true, false, false, S), Some(KeyAction::Save));
+        assert_eq!(key_action(true, true, false, S), Some(KeyAction::SaveAs));
+        assert_eq!(key_action(true, false, false, Z), Some(KeyAction::Undo));
+        assert_eq!(key_action(true, true, false, Z), Some(KeyAction::Redo));
+        // 原版语义：Ctrl+N 新窗口、Ctrl+T 新标签、Ctrl+E 源码、Ctrl+J 侧栏、Ctrl+K 目录
+        assert_eq!(key_action(true, false, false, N), Some(KeyAction::NewWindow));
+        assert_eq!(key_action(true, false, false, T), Some(KeyAction::NewTab));
+        assert_eq!(key_action(true, false, false, E), Some(KeyAction::ToggleSource));
+        assert_eq!(key_action(true, false, false, J), Some(KeyAction::ToggleSidebar));
+        assert_eq!(key_action(true, false, false, K), Some(KeyAction::ToggleToc));
+        assert_eq!(key_action(true, false, false, W), Some(KeyAction::CloseTab));
+        assert_eq!(key_action(true, false, false, Tab), Some(KeyAction::NextTab));
+        assert_eq!(key_action(true, true, false, Tab), Some(KeyAction::PrevTab));
+        assert_eq!(key_action(true, false, false, B), Some(KeyAction::Bold));
+        assert_eq!(key_action(true, false, false, I), Some(KeyAction::Italic));
+        assert_eq!(key_action(true, false, false, H), Some(KeyAction::BulletList));
+        assert_eq!(key_action(true, false, false, Enter), Some(KeyAction::BlockApplyNext));
+        assert_eq!(key_action(false, false, false, F3), Some(KeyAction::FindNext));
+        assert_eq!(key_action(false, true, false, F3), Some(KeyAction::FindPrev));
+        // 无 Ctrl 不触发、Alt 组合不认
+        assert_eq!(key_action(false, false, false, S), None);
+        assert_eq!(key_action(true, false, true, S), None);
     }
 
     #[test]
