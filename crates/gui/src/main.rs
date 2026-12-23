@@ -407,6 +407,28 @@ enum KeyAction {
     Typewriter,
     FocusMode,
     BlockApplyNext,
+    // Ctrl+Alt 组合（原版 keybindingsWindows）
+    ExportPdf,
+    Duplicate,
+    MathBlock,
+    HtmlBlock,
+    TaskList,
+    LooseList,
+    FrontMatter,
+    ReadOnly,
+    // 其余原版组合
+    CreateParagraph,
+    DeleteParagraph,
+    Table,
+    HorizontalLine,
+    Highlight,
+    InlineMath,
+    Strike,
+    Hyperlink,
+    Image,
+    Fullscreen,
+    Minimize,
+    SwitchTab(u8),
 }
 
 /// 修饰键必须精确匹配：Ctrl+Shift+S 是另存为、绝不误触发保存；
@@ -414,12 +436,27 @@ enum KeyAction {
 fn key_action(ctrl: bool, shift: bool, alt: bool, key: egui::Key) -> Option<KeyAction> {
     use egui::Key::*;
     if alt {
-        return None;
+        // 只认原版 Ctrl+Alt 已定义组合；Alt 单独/AltGr 字符不拦截
+        if !ctrl || shift {
+            return None;
+        }
+        return Some(match key {
+            E => KeyAction::ExportPdf,
+            D => KeyAction::Duplicate,
+            N => KeyAction::MathBlock,
+            H => KeyAction::HtmlBlock,
+            X => KeyAction::TaskList,
+            L => KeyAction::LooseList,
+            Y => KeyAction::FrontMatter,
+            R => KeyAction::ReadOnly,
+            _ => return None,
+        });
     }
     if !ctrl {
         return match (shift, key) {
             (false, F3) => Some(KeyAction::FindNext),
             (true, F3) => Some(KeyAction::FindPrev),
+            (false, F11) => Some(KeyAction::Fullscreen),
             _ => None,
         };
     }
@@ -454,8 +491,29 @@ fn key_action(ctrl: bool, shift: bool, alt: bool, key: egui::Key) -> Option<KeyA
         (true, F) => KeyAction::FindInFolder,
         (false, R) => KeyAction::Replace,
         (false, P) => KeyAction::CommandPalette,
+        (true, P) => KeyAction::CommandPalette,
         (false, Comma) => KeyAction::Preferences,
         (false, Enter) => KeyAction::BlockApplyNext,
+        (true, N) => KeyAction::CreateParagraph,
+        (true, D) => KeyAction::DeleteParagraph,
+        (true, T) => KeyAction::Table,
+        (true, U) => KeyAction::HorizontalLine,
+        (true, H) => KeyAction::Highlight,
+        (true, M) => KeyAction::InlineMath,
+        (false, D) => KeyAction::Strike,
+        (false, L) => KeyAction::Hyperlink,
+        (true, I) => KeyAction::Image,
+        (false, M) => KeyAction::Minimize,
+        (false, PageDown) => KeyAction::NextTab,
+        (false, PageUp) => KeyAction::PrevTab,
+        (false, Num1) => KeyAction::SwitchTab(0),
+        (false, Num2) => KeyAction::SwitchTab(1),
+        (false, Num3) => KeyAction::SwitchTab(2),
+        (false, Num4) => KeyAction::SwitchTab(3),
+        (false, Num5) => KeyAction::SwitchTab(4),
+        (false, Num6) => KeyAction::SwitchTab(5),
+        (false, Num7) => KeyAction::SwitchTab(6),
+        (false, Num8) => KeyAction::SwitchTab(7),
         _ => return None,
     })
 }
@@ -2265,6 +2323,77 @@ impl App {
         }
     }
 
+    /// 在光标处插入文本（块编辑/源码）；阅读态追加文末并切源码定位。
+    fn insert_at_cursor(&mut self, text: &str) {
+        if self.read_only {
+            return;
+        }
+        if self.editing_block.is_some() {
+            let pos = self
+                .block_selection
+                .map(|(_, b)| b)
+                .unwrap_or_else(|| self.block_edit_text.chars().count());
+            let byte = char_to_byte(&self.block_edit_text, pos);
+            self.block_edit_text.insert_str(byte, text);
+            let np = pos + text.chars().count();
+            self.block_selection = Some((np, np));
+            self.pending_block_cursor = Some((np, np));
+            self.block_focus_pending = true;
+        } else if self.mode == Mode::Source {
+            self.flush_parse();
+            let tab = &mut self.tabs[self.active];
+            let pos = self
+                .source_selection
+                .map(|(_, b)| b)
+                .unwrap_or_else(|| tab.source.chars().count());
+            let byte = char_to_byte(&tab.source, pos);
+            let mut src = tab.source.clone();
+            src.insert_str(byte, text);
+            tab.set_source(src, true);
+            let np = pos + text.chars().count();
+            self.source_selection = Some((np, np));
+            self.pending_source_cursor = Some((np, np));
+        } else {
+            self.mode = Mode::Source;
+            let tab = &mut self.tabs[self.active];
+            let src = format!("{}\n\n{text}\n", tab.source.trim_end());
+            tab.set_source(src, true);
+            let end = self.tabs[self.active].source.chars().count();
+            self.pending_source_cursor = Some((end, end));
+        }
+    }
+
+    /// 复制当前块（块编辑/阅读态复制编辑中或首块）或源码当前行。
+    fn duplicate_current(&mut self) {
+        if self.read_only {
+            return;
+        }
+        if self.mode == Mode::Source && self.editing_block.is_none() {
+            let tab = &self.tabs[self.active];
+            let pos = self.source_selection.map(|(a, _)| a).unwrap_or(0);
+            let byte = char_to_byte(&tab.source, pos);
+            let line_start = tab.source[..byte].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let line_end = tab.source[byte..]
+                .find('\n')
+                .map(|i| byte + i)
+                .unwrap_or(tab.source.len());
+            let line = tab.source[line_start..line_end].to_string();
+            self.insert_at_cursor(&format!("\n{line}"));
+        } else if let Some(idx) = self.editing_block {
+            let text = self.block_edit_text.clone();
+            self.apply_block_edit();
+            let tab = &mut self.tabs[self.active];
+            let src = rebuild_source(&tab.doc, idx, &format!("{text}\n\n{text}"));
+            tab.set_source(src, true);
+        } else {
+            self.status = if self.lang == Lang::Zh {
+                "先点开一块再 Ctrl+Alt+D 复制".into()
+            } else {
+                "Open a block first to duplicate".into()
+            };
+        }
+    }
+
     /// 查找匹配（缓存：标签/rev/查找串/选项不变不重算）。
     fn find_matches(&mut self) -> Vec<(usize, usize)> {
         let opts = self.search_options();
@@ -2644,14 +2773,17 @@ impl eframe::App for App {
                     self.show_sidebar = true;
                     self.side_tab = SideTab::Search;
                 }
-                FindNext => {
-                    if self.show_find {
-                        self.find_jump(1);
-                    }
-                }
-                FindPrev => {
-                    if self.show_find {
-                        self.find_jump(-1);
+                FindNext | FindPrev => {
+                    // F3 不依赖查找栏：有查找串直接跳并报当前/总数，
+                    // 没有查找串才打开查找栏让用户输入
+                    if self.find_text.is_empty() {
+                        self.show_find = true;
+                        self.find_focus_pending = true;
+                    } else {
+                        self.find_jump(if action == FindNext { 1 } else { -1 });
+                        let total = self.find_matches().len();
+                        let cur = self.find_current.map(|i| i + 1).unwrap_or(0);
+                        self.status = format!("{cur}/{total}");
                     }
                 }
                 CommandPalette => {
@@ -2664,6 +2796,60 @@ impl eframe::App for App {
                 Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 Typewriter => self.typewriter = !self.typewriter,
                 FocusMode => self.focus_mode = !self.focus_mode,
+                ExportPdf => self.export(true),
+                Duplicate => self.duplicate_current(),
+                MathBlock => self.insert_at_cursor("$$\n\n$$"),
+                HtmlBlock => self.insert_at_cursor("<!-- html -->"),
+                TaskList => self.prefix_selection("- [ ] "),
+                LooseList => self.insert_at_cursor("\n\n- "),
+                FrontMatter => {
+                    if self.tabs[self.active].doc.front_matter.is_none() {
+                        self.flush_parse();
+                        let tab = &mut self.tabs[self.active];
+                        let src = format!("---\ntitle: \n---\n\n{}", tab.source);
+                        tab.set_source(src, true);
+                    }
+                }
+                ReadOnly => {
+                    self.read_only = !self.read_only;
+                    if self.read_only {
+                        self.editing_block = None;
+                    }
+                    self.status = if self.lang == Lang::Zh {
+                        if self.read_only { "只读模式".into() } else { "可编辑".into() }
+                    } else if self.read_only {
+                        "Read-only".into()
+                    } else {
+                        "Editable".into()
+                    };
+                }
+                CreateParagraph => self.insert_at_cursor("\n\n"),
+                DeleteParagraph => {
+                    if let Some(idx) = self.editing_block.take() {
+                        let tab = &mut self.tabs[self.active];
+                        let src = rebuild_source(&tab.doc, idx, "");
+                        tab.set_source(src, true);
+                    }
+                }
+                Table => self
+                    .insert_at_cursor("| 列1 | 列2 |\n| --- | --- |\n|  |  |"),
+                HorizontalLine => self.insert_at_cursor("\n---\n"),
+                Highlight => self.wrap_selection("==", "=="),
+                InlineMath => self.wrap_selection("$", "$"),
+                Strike => self.wrap_selection("~~", "~~"),
+                Hyperlink => self.wrap_selection("[", "](url)"),
+                Image => self.wrap_selection("![", "](url)"),
+                Fullscreen => {
+                    let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
+                }
+                Minimize => ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+                SwitchTab(n) => {
+                    if (n as usize) < self.tabs.len() {
+                        self.active = n as usize;
+                        self.editing_block = None;
+                    }
+                }
                 BlockApplyNext => {
                     if self.editing_block.is_some() {
                         self.apply_block_edit_advance(true);
@@ -3676,6 +3862,7 @@ impl eframe::App for App {
                             .font(FontId::new(font_size * 0.95, FontFamily::Monospace))
                             .desired_width(f32::INFINITY)
                             .desired_rows(40)
+                            .interactive(!self.read_only)
                             .show(ui);
                             if let Some(range) = out.cursor_range {
                                 let r = range.as_sorted_char_range();
@@ -4241,9 +4428,15 @@ mod data_protection_tests {
         assert_eq!(key_action(true, false, false, Enter), Some(KeyAction::BlockApplyNext));
         assert_eq!(key_action(false, false, false, F3), Some(KeyAction::FindNext));
         assert_eq!(key_action(false, true, false, F3), Some(KeyAction::FindPrev));
-        // 无 Ctrl 不触发、Alt 组合不认
+        // 无 Ctrl 不触发；Alt 只认原版 Ctrl+Alt 组合
         assert_eq!(key_action(false, false, false, S), None);
         assert_eq!(key_action(true, false, true, S), None);
+        assert_eq!(key_action(true, false, true, E), Some(KeyAction::ExportPdf));
+        assert_eq!(key_action(true, false, true, D), Some(KeyAction::Duplicate));
+        assert_eq!(key_action(true, false, true, X), Some(KeyAction::TaskList));
+        assert_eq!(key_action(true, false, true, R), Some(KeyAction::ReadOnly));
+        assert_eq!(key_action(false, false, true, E), None);
+        assert_eq!(key_action(true, true, true, E), None);
     }
 
     #[test]
