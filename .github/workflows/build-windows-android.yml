@@ -203,7 +203,7 @@ jobs:
           $exe = Get-Item ".\target\release\marktext-reader.exe"
           if ($exe.Length -lt 5MB) { throw "binary unexpectedly small: $($exe.Length)" }
           $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  marktext-reader.exe" | Set-Content -Encoding ascii "target/release/marktext-reader.exe.sha256"
+          [IO.File]::WriteAllText("$PWD\target\release\marktext-reader.exe.sha256", "$hash  marktext-reader.exe`n")
           $exe | Select-Object Name, Length
 
       - name: Upload Windows exe + smoke screenshot
