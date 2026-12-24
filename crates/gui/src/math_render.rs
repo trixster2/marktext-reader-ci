@@ -2,8 +2,12 @@
 //!
 //! 性能设计：
 //! - 公式解析+排版+光栅化结果按 (latex, 字号, 颜色, DPR, display) 缓存纹理；
-//! - 含公式的段落/列表项按 (inlines 哈希, 可用宽, DPR) 缓存整段折行结果
-//!   （`Arc<InlineLayout>` 直接持有纹理句柄，缓存命中后每帧只做 painter 绘制，零重排、零解析）；
+//! - 含公式的段落/列表项按 (inlines 哈希, 可用宽, DPR) 缓存整段折行几何
+//!   （`Arc<InlineLayout>` 持有纹理句柄与文本/样式，缓存命中后零重排、零解析）；
+//! - 布局缓存绝不跨帧持有 `egui::text::Galley`：字体图集在首帧后确定
+//!   max_texture_side、DPI 变化或图集填满时会被重建，旧 Galley 的字形 UV
+//!   随即失效（文字占位还在、字形全丢）。绘制时按文本/样式用当前字体
+//!   重新 layout_job（egui 内部 galley 缓存命中，成本低）才能保证字形有效；
 //! - 缓存容量设上限，超出后整体清空回收显存/内存，避免长文档无限增长。
 
 use std::collections::HashMap;
@@ -46,9 +50,10 @@ struct PlacedItem {
 }
 
 enum PlacedKind {
+    /// 只存文本与样式，不存 Galley（跨帧持有会被字体图集重建失效，见文件头）。
     Text {
-        galley: Arc<egui::text::Galley>,
-        color: Color32,
+        text: String,
+        style: InlineStyle,
     },
     Math {
         texture: TextureHandle,
@@ -283,12 +288,19 @@ impl Line {
     }
 }
 
-fn paint_layout_items(painter: &egui::Painter, origin: Pos2, layout: &InlineLayout) {
+fn paint_layout_items(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    origin: Pos2,
+    layout: &InlineLayout,
+) {
     for it in &layout.items {
         let pos = Pos2::new(origin.x + it.x, origin.y + it.y);
         match &it.kind {
-            PlacedKind::Text { galley, color } => {
-                painter.galley(pos, galley.clone(), *color);
+            PlacedKind::Text { text, style } => {
+                // 每帧用当前字体重建 Galley：旧 Galley 跨帧会被图集重建失效。
+                let galley = text_galley(ui, text, style);
+                painter.galley(pos, galley, style.color);
             }
             PlacedKind::Math { texture, size } => {
                 painter.image(
@@ -420,7 +432,7 @@ impl MathRenderer {
                         let row_h = t.size.y.max(font_size * 1.5);
                         let box_w = (avail - 2.0).max(1.0);
                         egui::ScrollArea::horizontal()
-                            .id_salt(ui.id().with("math-hscroll"))
+                            .id_salt(ui.id().with(("math-hscroll", tex_src)))
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 let inner_w = t.size.x.max(box_w);
@@ -475,6 +487,7 @@ impl MathRenderer {
             Sense::click(),
         );
         paint_layout_items(
+            ui,
             &ui.painter().with_clip_rect(clip_rect),
             Pos2::new(rect.min.x, rect.min.y),
             &layout,
@@ -553,6 +566,7 @@ impl MathRenderer {
             _ => 0.0,
         };
         paint_layout_items(
+            ui,
             &ui.painter().with_clip_rect(clip),
             Pos2::new(left + dx, top),
             &layout,
@@ -575,8 +589,8 @@ impl MathRenderer {
             match tok {
                 RawToken::Break => items.push(Item {
                     kind: PlacedKind::Text {
-                        galley: text_galley(ui, " ", base),
-                        color: base.color,
+                        text: " ".to_string(),
+                        style: base.clone(),
                     },
                     w: 0.0,
                     baseline: 0.0,
@@ -591,8 +605,8 @@ impl MathRenderer {
                     let bl = text_baseline(h, &style, ui);
                     items.push(Item {
                         kind: PlacedKind::Text {
-                            galley: g,
-                            color: style.color,
+                            text: " ".to_string(),
+                            style: style.clone(),
                         },
                         w,
                         baseline: bl,
@@ -718,8 +732,8 @@ impl MathRenderer {
         let bl = text_baseline(h, style, ui);
         Item {
             kind: PlacedKind::Text {
-                galley: g,
-                color: style.color,
+                text,
+                style: style.clone(),
             },
             w,
             baseline: (bl - y_shift).max(0.0),
@@ -877,5 +891,90 @@ mod tests {
                 });
             });
         });
+    }
+
+    /// 回归：字体图集重建（首帧后 max_texture_side 确定 / DPI 变化 / 图集填满）
+    /// 会让跨帧缓存的旧 Galley 字形失效——行内公式段落普通文字全丢、
+    /// 表格中文全丢（占位宽度还在）。布局缓存只能存文本/样式，
+    /// 绘制时必须用当前字体重建 Galley，字形才会重新进新图集。
+    #[test]
+    fn inline_text_survives_font_atlas_recreation() {
+        let ctx = egui::Context::default();
+        let mut mr = MathRenderer::default();
+        let pal = crate::themes::THEMES[0];
+        let base = InlineStyle {
+            size: 16.0,
+            line_height: 1.6,
+            bold: false,
+            italic: false,
+            color: Color32::BLACK,
+            mono: false,
+            strike: false,
+            underline: false,
+        };
+        let inls = vec![
+            Inline::Text("中文段落 ".into()),
+            Inline::Math("x^2".into()),
+            Inline::Text(" 公式后中文 English".into()),
+        ];
+        let run_frame = |ctx: &egui::Context,
+                         mr: &mut MathRenderer,
+                         max_texture_side: usize|
+         -> egui::FullOutput {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+                max_texture_side: Some(max_texture_side),
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(600.0);
+                    mr.render_inline_flow(ui, &inls, &base, pal);
+                });
+            })
+        };
+        // 首帧：图集按较小 max_texture_side 建立，布局进缓存
+        let out1 = run_frame(&ctx, &mut mr, 2048);
+        assert_eq!(mr.layout_cache.len(), 1);
+        let texts1: String = out1
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts1.contains('中') && texts1.contains("English"), "首帧文字应在: {texts1}");
+        // 次帧：max_texture_side 确定为真实值 -> 字体图集重建，布局缓存键不变。
+        // 若绘制复用旧 Galley，字形不会进新图集，文字占位在、字形全丢。
+        let out2 = run_frame(&ctx, &mut mr, 16384);
+        assert_eq!(mr.layout_cache.len(), 1, "布局几何应继续命中缓存");
+        let font_delta = out2
+            .textures_delta
+            .set
+            .iter()
+            .find(|(id, _)| *id == egui::TextureId::default())
+            .expect("图集重建后文字字形必须重新上传到新图集");
+        assert!(
+            font_delta.1.image.width() > 0
+                && matches!(
+                    &font_delta.1.image,
+                    egui::ImageData::Color(img)
+                        if img.pixels.iter().filter(|px| px.a() > 0).count() > 100
+                ),
+            "新图集里应有实际字形像素"
+        );
+        let texts2: String = out2
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts2.contains('中') && texts2.contains("English"),
+            "图集重建后混排文字应在: {texts2}"
+        );
     }
 }

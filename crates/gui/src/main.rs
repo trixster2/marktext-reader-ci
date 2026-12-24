@@ -733,11 +733,14 @@ struct App {
     math_renderer: math_render::MathRenderer,
     /// 表格手动列宽（纯视图内存状态，绝不写入 source / 标 dirty）
     table_widths: HashMap<egui::Id, Vec<f32>>,
-    /// 表格自然宽度与 galley/行高缓存（有界，防内存膨胀）
+    /// 表格自然宽度与文本 Job/行高缓存（有界，防内存膨胀）
     table_caches: HashMap<egui::Id, TableViewCache>,
 }
 
-/// 表格视图缓存：空闲帧直接复用 galley 与行高，不重排文本。
+/// 表格视图缓存：空闲帧复用文本 Job 与行高。
+/// 绝不跨帧缓存 Galley：字体图集重建（首帧后 max_texture_side 确定、
+/// DPI 变化、图集填满）会让旧 Galley 字形 UV 失效，表现为表格中文全丢；
+/// 绘制时按 Job 用当前字体重新 layout_job（egui 内部缓存命中）。
 struct TableViewCache {
     rev: u64,
     fs_bits: u32,
@@ -747,7 +750,7 @@ struct TableViewCache {
     l_theme: usize,
     l_widths_q: Vec<u32>,
     l_row_count: usize,
-    galleys: Vec<Option<std::sync::Arc<egui::text::Galley>>>,
+    jobs: Vec<Option<LayoutJob>>,
     row_heights: Vec<f32>,
 }
 
@@ -762,7 +765,7 @@ impl Default for TableViewCache {
             l_theme: usize::MAX,
             l_widths_q: Vec::new(),
             l_row_count: usize::MAX,
-            galleys: Vec::new(),
+            jobs: Vec::new(),
             row_heights: Vec::new(),
         }
     }
@@ -1823,7 +1826,7 @@ impl App {
     /// - 最小列宽防逐字竖排；窄表默认铺满视图；宽表保持自然列宽并表内横滚；
     /// - 拖列分隔线调单列宽（双击自适应），拖右边缘或右下把手按比例调整表总宽；
     /// - 所有宽度仅存内存 `table_widths`，绝不修改 tab.source / dirty / rev；
-    /// - galley 与行高按 (rev, 字号, 主题, 量化列宽) 缓存，空闲帧零文本重排。
+    /// - 文本 Job 与行高按 (rev, 字号, 主题, 量化列宽) 缓存；Galley 每帧重建防图集失效。
     #[allow(clippy::too_many_arguments)]
     fn render_table(
         &mut self,
@@ -1945,7 +1948,7 @@ impl App {
         let total_w: f32 = widths.iter().sum();
         let table_h_est: f32 = (rows.len() + 1) as f32 * (fs * self.line_height + 2.0 * CELL_PAD_Y);
 
-        // 3. galley 与行高（量化到 1px 列宽缓存；拖动帧只重排一次，静止帧完全复用）
+        // 3. 文本 Job 与行高（量化到 1px 列宽缓存；Galley 不跨帧缓存，见 TableViewCache）
         let widths_q: Vec<u32> = widths.iter().map(|w| w.round().max(1.0) as u32).collect();
         let rebuild = match self.table_caches.get(&id) {
             Some(c) => {
@@ -1960,7 +1963,7 @@ impl App {
         if rebuild {
             let line_h = self.line_height;
             let theme_idx = self.theme_idx;
-            let mut new_galleys: Vec<Option<std::sync::Arc<egui::text::Galley>>> =
+            let mut new_jobs: Vec<Option<LayoutJob>> =
                 Vec::with_capacity((rows.len() + 1) * n_cols);
             let mut new_heights: Vec<f32> = Vec::with_capacity(rows.len() + 1);
             for r in 0..=rows.len() {
@@ -1986,17 +1989,17 @@ impl App {
                         if math_render::has_inline_math(inls) {
                             let mh = self.math_renderer.measure_inline_cell(ui, inls, &style, pal, inner_w);
                             max_h = max_h.max(mh);
-                            new_galleys.push(None);
+                            new_jobs.push(None);
                         } else {
                             let mut job = LayoutJob::default();
                             inlines_job(inls, &style, pal, &mut job);
                             job.wrap.max_width = inner_w;
-                            let g = ui.fonts(|f| f.layout_job(job));
+                            let g = ui.fonts(|f| f.layout_job(job.clone()));
                             max_h = max_h.max(g.size().y);
-                            new_galleys.push(Some(g));
+                            new_jobs.push(Some(job));
                         }
                     } else {
-                        new_galleys.push(None);
+                        new_jobs.push(None);
                     }
                 }
                 let min_h = fs * line_h.max(1.2) + 2.0 * CELL_PAD_Y + 2.0;
@@ -2008,11 +2011,11 @@ impl App {
             entry.l_theme = theme_idx;
             entry.l_row_count = rows.len() + 1;
             entry.l_widths_q = widths_q;
-            entry.galleys = new_galleys;
+            entry.jobs = new_jobs;
             entry.row_heights = new_heights;
         }
-        let (galleys, row_heights) = match self.table_caches.get(&id) {
-            Some(c) => (c.galleys.clone(), c.row_heights.clone()),
+        let (jobs, row_heights) = match self.table_caches.get(&id) {
+            Some(c) => (c.jobs.clone(), c.row_heights.clone()),
             None => (
                 Vec::new(),
                 vec![table_h_est / (rows.len() + 1) as f32; rows.len() + 1],
@@ -2114,9 +2117,11 @@ impl App {
                             );
                             continue;
                         }
-                        let Some(Some(g)) = galleys.get(r * n_cols + c) else {
+                        let Some(Some(job)) = jobs.get(r * n_cols + c) else {
                             continue;
                         };
+                        // 每帧用当前字体重建 Galley，防字体图集重建后旧字形失效。
+                        let g = ui.fonts(|f| f.layout_job(job.clone()));
                         let inner_left = origin.x + col_starts[c] + CELL_PAD_X;
                         let inner_w = (widths[c] - 2.0 * CELL_PAD_X).max(1.0);
                         let align = aligns.get(c).copied().unwrap_or(Align::None);
@@ -2126,9 +2131,7 @@ impl App {
                             _ => 0.0,
                         };
                         let pos = egui::pos2(inner_left + dx, row_top + CELL_PAD_Y);
-                        painter
-                            .with_clip_rect(clip)
-                            .galley(pos, g.clone(), pal.text);
+                        painter.with_clip_rect(clip).galley(pos, g, pal.text);
                     }
                 }
 
