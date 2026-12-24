@@ -138,9 +138,14 @@ fn theme_css(t: &Theme, font_pct: i32, line_pct: i32, flags: i32) -> String {
          margin-right:1em;text-align:right;color:{muted};user-select:none}}\
          pre.linenums{{counter-reset:cl}}\
          blockquote{{margin:.9em 0;padding:.15em 0 .15em 14px;border-left:4px solid {accent};color:{muted}}}\
-         table{{display:block;overflow-x:auto;-webkit-overflow-scrolling:touch;\
-         border-collapse:collapse;margin:1em 0;font-size:.92em}}\
-         th,td{{border:1px solid {border};padding:7px 10px;white-space:nowrap}}\
+         .table-wrap{{overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%;\
+         margin:1em 0;border:1px solid {border};border-radius:8px}}\
+         table{{display:table;width:max-content;min-width:100%;table-layout:auto;\
+         border-collapse:collapse;margin:0;font-size:.92em}}\
+         th,td{{border:none;border-right:1px solid {border};border-bottom:1px solid {border};\
+         padding:8px 12px;min-width:5.5em;max-width:22em;vertical-align:top;\
+         white-space:normal;word-break:normal;overflow-wrap:anywhere}}\
+         tr>*:last-child{{border-right:none}}tbody tr:last-child td{{border-bottom:none}}\
          th{{background:{code_bg}}}img{{max-width:100%;border-radius:10px}}\
          hr{{border:none;border-top:1px solid {border};margin:1.6em 0}}\
          ul,ol{{padding-left:1.45em}}li{{margin:.34em 0}}\
@@ -268,6 +273,16 @@ fn error_page(msg: &str, theme: i32, font_pct: i32) -> String {
     )
 }
 
+/// 把 <table> 包进独立横向滚动容器 .table-wrap（原生 display:table 保留在内部）。
+/// 只改安卓阅读页 HTML，不污染 core 导出 HTML 结构；表格未嵌套时 replace 一一对应。
+fn wrap_tables(html: &str) -> String {
+    if !html.contains("<table>") {
+        return html.to_string();
+    }
+    let wrapped = html.replace("<table>", "<div class=\"table-wrap\"><table>");
+    wrapped.replace("</table>", "</table></div>")
+}
+
 fn render_page(md: &str, theme: i32, font_pct: i32, line_pct: i32, flags: i32) -> String {
     if let Err(e) = guard(md) {
         return error_page(&e, theme, font_pct);
@@ -280,6 +295,7 @@ fn render_page(md: &str, theme: i32, font_pct: i32, line_pct: i32, flags: i32) -
         if flags & FLAG_LINE_NUMBERS != 0 {
             body = add_line_numbers(&body);
         }
+        body = wrap_tables(&body);
         let extra = if flags & FLAG_RICH != 0 {
             rich_assets(&body, t)
         } else {
@@ -656,5 +672,22 @@ mod tests {
         assert!(html.contains("class=\"linenums\""), "{html}");
         assert_eq!(html.matches("class=\"cl\"").count(), 2);
         assert!(html.contains("padding:38vh"), "{html}");
+    }
+
+    #[test]
+    fn table_scroll_wrapper_and_readable_min_width() {
+        let md = "| 名称 | 很长的中文说明列 | 数值 |\n| --- | --- | --- |\n| A | 这是一段需要换行但不能逐字竖排的说明文字 | 123 |\n\n第二表：\n\n| X | Y |\n| - | - |\n| 1 | 2 |\n";
+        let html = render_page(md, 0, 100, 160, 0);
+        assert_eq!(html.matches("<div class=\"table-wrap\"><table>").count(), 2, "{html}");
+        assert_eq!(html.matches("</table></div>").count(), 2, "{html}");
+        // 关键 CSS：原生 table 布局 + max-content 展开 + min-width:100% 填满宽屏 +
+        // 单元格最小列宽 5.5em 防止窄列逐字竖排，超宽内容在 .table-wrap 内横滚
+        assert!(html.contains(".table-wrap{overflow-x:auto"), "{html}");
+        assert!(html.contains("width:max-content;min-width:100%"), "{html}");
+        assert!(html.contains("min-width:5.5em;max-width:22em"), "{html}");
+        assert!(!html.contains("table{display:block"), "{html}");
+        // 无表格文档不注入多余容器
+        let plain = render_page("普通段落\n", 0, 100, 160, 0);
+        assert!(!plain.contains("<div class=\"table-wrap\""), "{plain}");
     }
 }

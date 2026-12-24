@@ -9,7 +9,7 @@ core-version=0.1.0
 29859facf2d8f614ac193800a9246dc8186be18e6fb8f05acff7c146afd6a550  crates/core/src/render.rs
 a488d8e75aeaa0e75b17d588387d3105d70bb2f0cc76cfc1b9742b66744a81ff  crates/core/src/sanitize.rs
 d0f0d9f1464540f9476e270528ab0d84348dc699c009157d99b7d07b545f87ac  crates/core/Cargo.toml
-041e971bca99b336069eeed6b44122e0f617a14e81fcdae533d01c734eaf5468  crates/android-jni/src/lib.rs
+5c00be58b869066c3971305f3aa022db69b37e9537a44bf42fab77e3aac553c6  crates/android-jni/src/lib.rs
 16d27d7e95d2fe323c21a190f5ac595a623b4326415654a0e02206097f8781fc  crates/gui/src/themes.rs
 fa140498b8cfc8302cbe5e7cb1bdbc1f952bc38b3fa258ede09e73edbf9a74bc  katex.min.js
 a8a6a6f805b074a8261a2825c86f99c8054acb3b35f50bb7e24a4f9f2c3c3b9f  mermaid.min.js

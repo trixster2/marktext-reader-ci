@@ -3,6 +3,7 @@ package com.marktext.reader;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Color;
@@ -69,7 +70,8 @@ public class MainActivity extends Activity {
     private EditText searchBox, replaceBox, editor;
     private CheckBox caseBox, regexBox, wholeBox;
     private Button[] navBtns = new Button[5];
-    private Button editBtn, focusExitBtn;
+    private Button editBtn, focusExitBtn, rotateBtn;
+    private CheckBox landscapeBox;
     private final List<Button> themeBtns = new ArrayList<>();
     private final List<CheckBox> settingBoxes = new ArrayList<>();
     private final List<TextView> panelTitles = new ArrayList<>();
@@ -94,6 +96,7 @@ public class MainActivity extends Activity {
     private int fontPct = 100, linePct = 160;
     private boolean autoSave = false, lineNumbers = true, typewriter = false;
     private boolean focusMode = false, richRender = true;
+    private boolean landscapeMode = false;
     private boolean searchCase = false, searchRegex = false, searchWhole = false;
 
     private String L(String zh, String english) { return en ? english : zh; }
@@ -103,6 +106,7 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences("reader", MODE_PRIVATE);
         loadPrefs();
+        applyRequestedOrientation();
         buildUi();
         applyChrome();
         if (!handleIntent(getIntent())) {
@@ -185,6 +189,42 @@ public class MainActivity extends Activity {
         searchCase = prefs.getBoolean("searchCaseSensitive", false);
         searchRegex = prefs.getBoolean("searchRegex", false);
         searchWhole = prefs.getBoolean("searchWholeWord", false);
+        landscapeMode = prefs.getBoolean("landscapeMode", false);
+    }
+
+    private void applyRequestedOrientation() {
+        // 固定方向锁：只由界面控件切换，不读取重力/陀螺仪传感器
+        setRequestedOrientation(landscapeMode
+            ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+            : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+    }
+
+    private void setLandscapeMode(boolean on) {
+        landscapeMode = on;
+        prefs.edit().putBoolean("landscapeMode", landscapeMode).apply();
+        applyRequestedOrientation();
+        updateRotateLabel();
+        status(landscapeMode
+            ? L("已锁定横屏（点「竖屏」切回，不随陀螺仪转动）", "Landscape locked (manual)")
+            : L("已锁定竖屏", "Portrait locked"));
+    }
+
+    private void updateRotateLabel() {
+        if (rotateBtn != null) {
+            rotateBtn.setText(landscapeMode ? L("竖屏", "Portrait") : L("横屏", "Landscape"));
+        }
+        if (landscapeBox != null && landscapeBox.isChecked() != landscapeMode) {
+            landscapeBox.setChecked(landscapeMode);
+        }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        // Manifest 已声明 orientation|screenSize：Activity 不重建，
+        // WebView 阅读位置与编辑内容保留，仅同步方向控件状态。
+        landscapeMode = newConfig.orientation == Configuration.ORIENTATION_LANDSCAPE;
+        updateRotateLabel();
     }
 
     private int themeIdx() {
@@ -214,6 +254,7 @@ public class MainActivity extends Activity {
         themeBtns.clear();
         settingBoxes.clear();
         panelTitles.clear();
+        landscapeBox = null;
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
 
@@ -228,6 +269,9 @@ public class MainActivity extends Activity {
         titleView.setSingleLine(true);
         titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
         topBar.addView(titleView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        rotateBtn = btn(L("横屏", "Landscape"), v -> setLandscapeMode(!landscapeMode));
+        rotateBtn.setTextSize(13);
+        topBar.addView(rotateBtn);
         editBtn = btn(L("编辑", "Edit"), v -> toggleEditor());
         topBar.addView(editBtn);
         topBar.addView(btn(L("打开", "Open"), v -> openPicker()));
@@ -245,6 +289,8 @@ public class MainActivity extends Activity {
         ws.setBuiltInZoomControls(true);
         ws.setDisplayZoomControls(false);
         ws.setSupportZoom(true);
+        // 不做整页缩略缩放：宽表在表内横向滚动，文字保持正常字号
+        ws.setLoadWithOverviewMode(false);
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
@@ -519,6 +565,9 @@ public class MainActivity extends Activity {
             render();
         }));
         box.addView(check(L("专注模式", "Focus Mode"), focusMode, v -> setFocus(((CheckBox) v).isChecked())));
+        landscapeBox = check(L("横屏模式（手动切换，不随重力旋转）", "Landscape (manual, no sensor)"), landscapeMode,
+            v -> setLandscapeMode(!landscapeMode));
+        box.addView(landscapeBox);
         box.addView(check(L("代码行号", "Code Line Numbers"), lineNumbers, v -> {
             lineNumbers = ((CheckBox) v).isChecked();
             prefs.edit().putBoolean("codeBlockLineNumbers", lineNumbers).apply();
@@ -658,6 +707,8 @@ public class MainActivity extends Activity {
             navBtns[i].setTypeface(i == activeTab ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
         }
         editBtn.setTextColor(accent);
+        if (rotateBtn != null) rotateBtn.setTextColor(accent);
+        updateRotateLabel();
         focusExitBtn.setTextColor(accent);
         focusExitBtn.setBackgroundColor(panel);
         themeLabel.setText(L("主题：", "Theme: ") + Themes.NAME[t]
