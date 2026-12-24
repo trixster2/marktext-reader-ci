@@ -63,10 +63,10 @@ Cargo workspace 三包，对应 MarkText 的 muya / desktop 分层：
 | 代码高亮 | Prism/CodeMirror | 自写词法着色（关键字/字符串/注释/数字/类型）+ 行号 | ⚠️ 轻量版 |
 | 图片 | 相对路径/上传 | 本地图片相对路径加载显示；网络图只显示占位文字 | ⚠️ 半 |
 | 中文界面 | zh-CN locale | 默认简体中文，词条对齐原版 zh-CN.json，可切 English；CJK 字体自动加载 | ✅ |
-| 拼写检查/Pandoc | spellchecker + pandoc.ts | 英文基础词典（~1600 词根+词形规则）红下划线+建议+自定义词典；Pandoc 检测+9 格式导出（docx/odt/epub 等） | ⚠️ 基础版（图片上传/自动更新未做） |
+| Pandoc | pandoc.ts | Pandoc 检测+9 格式导出（docx/odt/epub 等）；拼写检查已移除 | ⚠️ 基础版（图片上传/自动更新未做） |
 | 所见即所得编辑 | Muya 核心（contenteditable 逐字编辑） | egui 内块级编辑；WebView 层 contenteditable 逐字光标/选区/IME、工具栏、公式图表双击改源码 | ⚠️ Web 层逐字，非 muya AST 同步 |
 | KaTeX/Mermaid/PlantUML | 富块渲染 | egui 内近似排版；WebView 层 vendored katex 0.19.1 + mermaid 12.2.0（与原版同版本，MIT）真渲染全图种 | ✅ Web 层；PlantUML 未做 |
-| 文件监听/标签页/偏好 | Electron 主进程 + Pinia | notify 监听（未改自动重载、已改弹窗）、多标签、偏好窗（语言/字号/行高/宽度/自动保存/行号/主题/拼写/Pandoc，**持久化到 preferences.txt**） | ✅ |
+| 文件监听/标签页/偏好 | Electron 主进程 + Pinia | notify 监听（未改自动重载、已改弹窗）、多标签、偏好窗（语言/字号/行高/宽度/自动保存/行号/主题/Pandoc，**持久化到 preferences.txt**） | ✅ |
 | 源码模式 | CodeMirror | GUI 内等宽源码编辑 + 行号 | ✅ |
 
 ## 怎么跑
