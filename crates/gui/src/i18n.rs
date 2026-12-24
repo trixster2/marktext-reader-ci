@@ -80,11 +80,6 @@ pub struct S {
     pub regex: &'static str,
     pub whole_word: &'static str,
     pub replace_one: &'static str,
-    pub spellcheck: &'static str,
-    pub spell_no_underline: &'static str,
-    pub spell_panel: &'static str,
-    pub add_to_dict: &'static str,
-    pub no_misspellings: &'static str,
     pub follow_system: &'static str,
     pub light_theme: &'static str,
     pub dark_theme: &'static str,
@@ -93,7 +88,6 @@ pub struct S {
     pub pandoc_not_found: &'static str,
     pub pandoc_recheck: &'static str,
     pub show_pandoc: &'static str,
-    pub custom_dict: &'static str,
 }
 
 pub fn strings(lang: Lang) -> S {
@@ -171,11 +165,6 @@ pub fn strings(lang: Lang) -> S {
             regex: "正则",
             whole_word: "全词匹配",
             replace_one: "替换一处",
-            spellcheck: "拼写检查（英文基础词典）",
-            spell_no_underline: "不显示拼写下划线",
-            spell_panel: "拼写检查",
-            add_to_dict: "加入词典",
-            no_misspellings: "未发现拼写问题",
             follow_system: "跟随系统深/浅色",
             light_theme: "浅色主题",
             dark_theme: "深色主题",
@@ -184,7 +173,6 @@ pub fn strings(lang: Lang) -> S {
             pandoc_not_found: "未检测到 Pandoc，请先安装或在偏好设置里填路径",
             pandoc_recheck: "重新检测",
             show_pandoc: "文件菜单显示 Pandoc 转换",
-            custom_dict: "自定义词典词数",
         },
         Lang::En => S {
             file: "File",
@@ -259,11 +247,6 @@ pub fn strings(lang: Lang) -> S {
             regex: "Regex",
             whole_word: "Whole Word",
             replace_one: "Replace",
-            spellcheck: "Spell Check (basic English dictionary)",
-            spell_no_underline: "Hide spelling underlines",
-            spell_panel: "Spell Check",
-            add_to_dict: "Add to Dictionary",
-            no_misspellings: "No spelling issues found",
             follow_system: "Follow System Light/Dark",
             light_theme: "Light Theme",
             dark_theme: "Dark Theme",
@@ -272,7 +255,6 @@ pub fn strings(lang: Lang) -> S {
             pandoc_not_found: "Pandoc not found; install it or set its path in Preferences",
             pandoc_recheck: "Re-check",
             show_pandoc: "Show Pandoc conversion in File menu",
-            custom_dict: "Custom dictionary words",
         },
     }
 }

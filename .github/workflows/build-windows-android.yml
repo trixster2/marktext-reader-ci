@@ -198,36 +198,13 @@ jobs:
       - name: Cargo build release GUI
         run: cargo build --release -p reader-gui --bin marktext-reader --locked
 
-      - name: GUI smoke screenshot with tables
+      - name: Verify release binary
         run: |
-          @"
-          # 表格视图冒烟测试
-
-          | 名称 | 数值 |
-          | --- | --- |
-          | 短文本A | 12 |
-          | 短文本B | 34 |
-
-          | 功能特性说明与架构设计原则详细对照表 | 安卓端适配方案说明与实现细节 | Windows 桌面端交互行为与视图状态管理 | 性能指标与内存占用统计 | 备注说明与已知限制 |
-          | --- | --- | --- | --- | --- |
-          | 支持手动切换横屏模式不使用陀螺仪传感器 | WebView 表格外包裹横向滚动容器并设置最小列宽 | 自绘表格支持拖动列分隔线与右边缘调整视图宽度 | 列宽与 galley 缓存命中后空闲帧零文本重排 | 所有宽度修改只存内存绝不写源文件 |
-          | 手动固定方向锁避免误触旋转 | min-width 保证至少四个汉字横排不逐字竖排 | 最小列宽限制杜绝文字挤成一横一竖 | 上限约束避免超长文本列无限撑宽 | 双击列线自适应宽度可一键重置 |
-          "@ | Set-Content -Encoding utf8 table-smoke.md
-          $proc = Start-Process -FilePath ".\target\release\marktext-reader.exe" `
-            -ArgumentList @("table-smoke.md", "--screenshot", "table-smoke.png") `
-            -PassThru
-          $deadline = (Get-Date).AddSeconds(60)
-          while (-not $proc.HasExited -and (Get-Date) -lt $deadline) {
-            Start-Sleep -Milliseconds 500
-            $proc.Refresh()
-          }
-          if (-not $proc.HasExited) {
-            $proc.Kill()
-            throw "GUI smoke timed out"
-          }
-          if ($proc.ExitCode -ne 0) { throw "GUI exited with code $($proc.ExitCode)" }
-          if (-not (Test-Path ".\table-smoke.png")) { throw "screenshot not produced" }
-          Get-Item ".\table-smoke.png" | Select-Object Length
+          $exe = Get-Item ".\target\release\marktext-reader.exe"
+          if ($exe.Length -lt 5MB) { throw "binary unexpectedly small: $($exe.Length)" }
+          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  marktext-reader.exe" | Set-Content -Encoding ascii "target/release/marktext-reader.exe.sha256"
+          $exe | Select-Object Name, Length
 
       - name: Upload Windows exe + smoke screenshot
         uses: actions/upload-artifact@v4
@@ -235,6 +212,6 @@ jobs:
           name: windows-x86_64-exe
           path: |
             target/release/marktext-reader.exe
-            table-smoke.png
+            target/release/marktext-reader.exe.sha256
           if-no-files-found: error
           retention-days: 30

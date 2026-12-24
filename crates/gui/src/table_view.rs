@@ -144,31 +144,24 @@ pub fn initial_widths(natural: &[f32], fill_w: f32, font_size: f32) -> Vec<f32> 
     out
 }
 
-/// 把因下限钳制导致的总宽偏差按比例修正到高于下限的列上。
+/// 把因下限钳制导致的总宽偏差修正：富余按当前列宽比例分配，缺口从高于下限的列收回。
 fn correct_sum(widths: &mut [f32], target: f32, floor: f32) {
     let cur: f32 = widths.iter().sum();
     let diff = target - cur;
-    if diff.abs() < 0.05 {
+    if diff.abs() < 0.05 || cur <= 0.0 {
         return;
     }
     if diff > 0.0 {
-        // 有富余：只往还能加的列（宽度 > floor）分配，或全部列平分富余
-        let room: f32 = widths.iter().map(|w| (*w - floor).max(0.0)).sum();
-        if room > 1.0 {
-            for w in widths.iter_mut() {
-                *w += diff * (*w - floor).max(0.0) / room;
-            }
-            return;
+        for w in widths.iter_mut() {
+            *w = (*w + diff * (*w / cur)).max(floor);
         }
     } else {
-        // 需缩减：从高于 floor 的列按比例收回
         let room: f32 = widths.iter().map(|w| (*w - floor).max(0.0)).sum();
         if room >= -diff - 0.01 {
             for w in widths.iter_mut() {
                 let take = -diff * (*w - floor).max(0.0) / room.max(1e-3);
                 *w = (*w - take).max(floor);
             }
-            return;
         }
     }
 }

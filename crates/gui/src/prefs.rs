@@ -20,9 +20,6 @@ pub struct Preferences {
     pub typewriter: bool,
     pub focus_mode: bool,
     pub source_mode: bool,
-    pub spellchecker_enabled: bool,
-    pub spellchecker_no_underline: bool,
-    pub spellchecker_language: String,
     pub search_regex: bool,
     pub search_case_sensitive: bool,
     pub search_whole_word: bool,
@@ -47,9 +44,6 @@ impl Default for Preferences {
             typewriter: false,
             focus_mode: false,
             source_mode: false,
-            spellchecker_enabled: true,
-            spellchecker_no_underline: false,
-            spellchecker_language: "en-US".into(),
             search_regex: false,
             search_case_sensitive: false,
             search_whole_word: false,
@@ -111,8 +105,7 @@ impl Preferences {
              theme={}\nfollowSystemTheme={}\nlightModeTheme={}\ndarkModeTheme={}\n\
              language={}\nfontSize={}\nlineHeight={}\neditorLineWidth={}\n\
              autoSave={}\ncodeBlockLineNumbers={}\nshowSidebar={}\ntypewriter={}\n\
-             focusMode={}\nsourceCodeModeEnabled={}\nspellcheckerEnabled={}\n\
-             spellcheckerNoUnderline={}\nspellcheckerLanguage={}\nsearchRegex={}\n\
+             focusMode={}\nsourceCodeModeEnabled={}\nsearchRegex={}\n\
              searchCaseSensitive={}\nsearchWholeWord={}\nshowPandocConvert={}\npandocPath={}\n",
             esc(&self.theme_id),
             b(self.follow_system_theme),
@@ -128,9 +121,6 @@ impl Preferences {
             b(self.typewriter),
             b(self.focus_mode),
             b(self.source_mode),
-            b(self.spellchecker_enabled),
-            b(self.spellchecker_no_underline),
-            esc(&self.spellchecker_language),
             b(self.search_regex),
             b(self.search_case_sensitive),
             b(self.search_whole_word),
@@ -184,9 +174,6 @@ impl Preferences {
                 "typewriter" => p.typewriter = bool_v,
                 "focusMode" => p.focus_mode = bool_v,
                 "sourceCodeModeEnabled" => p.source_mode = bool_v,
-                "spellcheckerEnabled" => p.spellchecker_enabled = bool_v,
-                "spellcheckerNoUnderline" => p.spellchecker_no_underline = bool_v,
-                "spellcheckerLanguage" => p.spellchecker_language = unesc(v),
                 "searchRegex" => p.search_regex = bool_v,
                 "searchCaseSensitive" => p.search_case_sensitive = bool_v,
                 "searchWholeWord" => p.search_whole_word = bool_v,
@@ -222,12 +209,15 @@ mod tests {
         let p = Preferences {
             theme_id: "dracula".into(),
             font_size: 18.5,
-            spellchecker_enabled: false,
             pandoc_path: "/opt/my tools/pandoc".into(),
             search_regex: true,
             ..Default::default()
         };
         assert_eq!(Preferences::from_text(&p.to_text()), p);
+        assert!(!p.to_text().contains("spellchecker"));
+        // Legacy config keys from spell checker era are ignored gracefully.
+        let legacy = Preferences::from_text("theme=nord\nspellcheckerEnabled=true\n");
+        assert_eq!(legacy.theme_id, "nord");
     }
     #[test]
     fn tolerant_parse() {

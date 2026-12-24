@@ -11,7 +11,6 @@ mod pdf;
 mod prefs;
 mod reading;
 mod search;
-mod spell;
 mod table_view;
 mod themes;
 mod web;
@@ -631,7 +630,6 @@ type FindCache = (usize, u64, String, search::SearchOptions, Vec<(usize, usize)>
 /// 本帧已渲染阅读块的几何信息：(顶层块下标, Label 矩形, galley)
 type ReadingBlockGeom = (usize, egui::Rect, std::sync::Arc<egui::text::Galley>);
 /// 文件树目录缓存条目：(mtime, 条目, canonical, 是否符号链接)
-type SpellCache = ((usize, u64), Vec<(String, usize)>);
 type DirCacheEntry = (Option<SystemTime>, Vec<PathBuf>, Option<PathBuf>, bool);
 
 struct App {
@@ -661,12 +659,6 @@ struct App {
     follow_system_theme: bool,
     light_theme_idx: usize,
     dark_theme_idx: usize,
-    spell_enabled: bool,
-    spell_no_underline: bool,
-    spell_lang: String,
-    spell: spell::SpellChecker,
-    show_spell_panel: bool,
-    spell_cache: Option<SpellCache>,
     show_pandoc: bool,
     pandoc_path: String,
     pandoc_detected: Option<Option<(PathBuf, String)>>, // None=未检测
@@ -821,12 +813,6 @@ impl App {
                 .unwrap_or_else(|| themes::first_of(false)),
             dark_theme_idx: themes::theme_index(&pref.dark_theme_id)
                 .unwrap_or_else(|| themes::first_of(true)),
-            spell_enabled: pref.spellchecker_enabled,
-            spell_no_underline: pref.spellchecker_no_underline,
-            spell_lang: pref.spellchecker_language.clone(),
-            spell: spell::SpellChecker::new(spell::load_custom_dictionary()),
-            show_spell_panel: false,
-            spell_cache: None,
             show_pandoc: pref.show_pandoc_convert,
             pandoc_path: pref.pandoc_path.clone(),
             pandoc_detected: None,
@@ -1259,9 +1245,6 @@ impl App {
             typewriter: self.typewriter,
             focus_mode: self.focus_mode,
             source_mode: self.mode == Mode::Source,
-            spellchecker_enabled: self.spell_enabled,
-            spellchecker_no_underline: self.spell_no_underline,
-            spellchecker_language: self.spell_lang.clone(),
             search_regex: self.search_regex,
             search_case_sensitive: self.case_sensitive,
             search_whole_word: self.search_whole_word,
@@ -1434,22 +1417,16 @@ struct InlineStyle {
     mono: bool,
     strike: bool,
     underline: bool,
-    spell_bad: bool,
 }
 fn inlines_job(
     inlines: &[Inline],
     base: &InlineStyle,
     pal: Palette,
     job: &mut LayoutJob,
-    spell: Option<&spell::SpellChecker>,
 ) {
     for i in inlines {
         match i {
-            Inline::Text(t) => match spell {
-                // 拼写检查开启：逐词切分，拼错的词加红色下划线（egui 无波浪线）
-                Some(checker) => append_spell_checked(job, t, base, checker),
-                None => append(job, t, base),
-            },
+            Inline::Text(t) => append(job, t, base),
             Inline::Code(c) => {
                 let st = InlineStyle {
                     mono: true,
@@ -1466,7 +1443,6 @@ fn inlines_job(
                 },
                 pal,
                 job,
-                spell,
             ),
             Inline::Strong(c) => inlines_job(
                 c,
@@ -1476,7 +1452,6 @@ fn inlines_job(
                 },
                 pal,
                 job,
-                spell,
             ),
             Inline::Strike(c) => inlines_job(
                 c,
@@ -1486,7 +1461,6 @@ fn inlines_job(
                 },
                 pal,
                 job,
-                spell,
             ),
             Inline::Sup(c) => inlines_job(
                 c,
@@ -1496,7 +1470,6 @@ fn inlines_job(
                 },
                 pal,
                 job,
-                spell,
             ),
             Inline::Sub(c) => inlines_job(
                 c,
@@ -1506,7 +1479,6 @@ fn inlines_job(
                 },
                 pal,
                 job,
-                spell,
             ),
             Inline::Math(m) => {
                 let st = InlineStyle {
@@ -1533,7 +1505,6 @@ fn inlines_job(
                 },
                 pal,
                 job,
-                spell,
             ),
             Inline::Image { alt, .. } => append(job, &format!("▦ {}", inlines_plain(alt)), base),
             Inline::SoftBreak => append(job, " ", base),
@@ -1546,42 +1517,6 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-/// 逐词渲染：保留原空白/标点，拼错的英文词标红下划线。
-fn append_spell_checked(
-    job: &mut LayoutJob,
-    text: &str,
-    base: &InlineStyle,
-    checker: &spell::SpellChecker,
-) {
-    let mut start = 0;
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_alphabetic() {
-            let wstart = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'\'') {
-                i += 1;
-            }
-            if wstart > start {
-                append(job, &text[start..wstart], base);
-            }
-            let word = &text[wstart..i];
-            let bad = !checker.is_correct(word.trim_matches('\''));
-            let st = InlineStyle {
-                spell_bad: bad,
-                ..copy_style(base)
-            };
-            append(job, word, &st);
-            start = i;
-        } else {
-            i += 1;
-        }
-    }
-    if start < text.len() {
-        append(job, &text[start..], base);
-    }
-}
-
 fn copy_style(s: &InlineStyle) -> InlineStyle {
     InlineStyle {
         size: s.size,
@@ -1592,7 +1527,6 @@ fn copy_style(s: &InlineStyle) -> InlineStyle {
         mono: s.mono,
         strike: s.strike,
         underline: s.underline,
-        spell_bad: false,
     }
 }
 fn append(job: &mut LayoutJob, text: &str, st: &InlineStyle) {
@@ -1609,9 +1543,7 @@ fn append(job: &mut LayoutJob, text: &str, st: &InlineStyle) {
             line_height: Some(st.size * st.line_height),
             color: st.color,
             italics: st.italic,
-            underline: if st.spell_bad {
-                egui::Stroke::new(1.2_f32, rgb(220, 50, 50)) // append 无 pal，拼写下划线保留语义红
-            } else if st.underline {
+            underline: if st.underline {
                 egui::Stroke::new(1.0_f32, st.color)
             } else {
                 egui::Stroke::NONE
@@ -2024,11 +1956,6 @@ impl App {
         if rebuild {
             let line_h = self.line_height;
             let theme_idx = self.theme_idx;
-            let spell_ref = if self.spell_enabled && !self.spell_no_underline {
-                Some(&self.spell)
-            } else {
-                None
-            };
             let mut new_galleys: Vec<Option<std::sync::Arc<egui::text::Galley>>> =
                 Vec::with_capacity((rows.len() + 1) * n_cols);
             let mut new_heights: Vec<f32> = Vec::with_capacity(rows.len() + 1);
@@ -2052,7 +1979,7 @@ impl App {
                             copy_style(base)
                         };
                         let mut job = LayoutJob::default();
-                        inlines_job(inls, &style, pal, &mut job, spell_ref);
+                        inlines_job(inls, &style, pal, &mut job);
                         job.wrap.max_width = (col_w - 2.0 * CELL_PAD_X - 2.0).max(24.0);
                         let g = ui.fonts(|f| f.layout_job(job));
                         max_h = max_h.max(g.size().y);
@@ -2343,7 +2270,6 @@ impl App {
             mono: false,
             strike: false,
             underline: false,
-            spell_bad: false,
         };
         let mut clicked = false;
         match block {
@@ -2361,11 +2287,6 @@ impl App {
                     },
                     pal,
                     &mut job,
-                    if self.spell_enabled && !self.spell_no_underline {
-                        Some(&self.spell)
-                    } else {
-                        None
-                    },
                 );
                 clicked = self.render_text_block(ui, job, block, top_idx);
                 if *level <= 2 {
@@ -2380,11 +2301,6 @@ impl App {
                     &base,
                     pal,
                     &mut job,
-                    if self.spell_enabled && !self.spell_no_underline {
-                        Some(&self.spell)
-                    } else {
-                        None
-                    },
                 );
                 clicked = self.render_text_block(ui, job, block, top_idx);
                 for i in inlines {
@@ -4037,10 +3953,6 @@ impl eframe::App for App {
                             ui.close();
                         }
                         ui.separator();
-                        if ui.button(s.spell_panel).clicked() {
-                            self.show_spell_panel = true;
-                            ui.close();
-                        }
                         if ui.button(s.find).clicked() {
                             self.show_find = true;
                             ui.close();
@@ -4198,37 +4110,6 @@ impl eframe::App for App {
                             s.reading
                         },
                     );
-                    if self.spell_enabled {
-                        // rev 作缓存键，不每帧全文哈希
-                        let key = (self.active, tab.rev);
-                        if self.spell_cache.as_ref().map(|(h, _)| *h) != Some(key) {
-                            let found = self.spell.check_text(&tab.source);
-                            self.spell_cache = Some((key, found));
-                        }
-                        let bad: usize = self
-                            .spell_cache
-                            .as_ref()
-                            .unwrap()
-                            .1
-                            .iter()
-                            .map(|(_, n)| n)
-                            .sum();
-                        ui.separator();
-                        let label = format!("{}: {bad}", s.spell_panel);
-                        if ui
-                            .selectable_label(
-                                false,
-                                RichText::new(label).color(if bad > 0 {
-                                    design::danger(pal)
-                                } else {
-                                    pal.muted
-                                }),
-                            )
-                            .clicked()
-                        {
-                            self.show_spell_panel = true;
-                        }
-                    }
                     ui.separator();
                     ui.label(
                         RichText::new(format!("{:.1}ms", self.frame_ms))
@@ -4522,22 +4403,6 @@ impl eframe::App for App {
                         }
                         ui.add_space(design::SPACE_S);
                         ui.separator();
-                        section_label(ui, pal, s.spellcheck);
-                        // 拼写检查（原版 spellcheckerEnabled/NoUnderline/Language）
-                        ui.checkbox(&mut self.spell_enabled, s.spellcheck);
-                        if self.spell_enabled {
-                            ui.checkbox(&mut self.spell_no_underline, s.spell_no_underline);
-                            ui.horizontal(|ui| {
-                                ui.label(format!(
-                                    "{}: {}",
-                                    s.custom_dict,
-                                    self.spell.custom_words().len()
-                                ));
-                                if ui.button(s.spell_panel).clicked() {
-                                    self.show_spell_panel = true;
-                                }
-                            });
-                        }
                         ui.add_space(design::SPACE_S);
                         ui.separator();
                         section_label(ui, pal, s.pandoc_convert);
@@ -4571,65 +4436,6 @@ impl eframe::App for App {
                     });
                 });
             self.show_settings = open;
-        }
-
-        // 拼写检查面板：拼错词 + 建议（点击替换全文）+ 加入自定义词典
-        if self.show_spell_panel {
-            let mut open = true;
-            let hash = (self.active, self.tabs[self.active].rev);
-            if self.spell_cache.as_ref().map(|(h, _)| *h) != Some(hash) {
-                let found = self
-                    .spell
-                    .check_text(&self.tabs[self.active].source.clone());
-                self.spell_cache = Some((hash, found));
-            }
-            let misspellings = self.spell_cache.as_ref().unwrap().1.clone();
-            let mut fix: Option<(String, String)> = None;
-            let mut learn: Option<String> = None;
-            egui::Window::new(s.spell_panel)
-                .open(&mut open)
-                .default_width(460.0)
-                .show(ctx, |ui| {
-                    if misspellings.is_empty() {
-                        empty_state(ui, pal, s.no_misspellings, "");
-                    }
-                    ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-                        for (word, count) in &misspellings {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(format!("{word} ×{count}"))
-                                        .color(design::danger(pal)),
-                                );
-                                for sug in self.spell.suggestions(word) {
-                                    if ui.small_button(&sug).clicked() {
-                                        fix = Some((word.clone(), sug));
-                                    }
-                                }
-                                if ui.small_button(s.add_to_dict).clicked() {
-                                    learn = Some(word.clone());
-                                }
-                            });
-                        }
-                    });
-                });
-            if let Some((word, sug)) = fix {
-                let opts = search::SearchOptions {
-                    regex: false,
-                    case_sensitive: false,
-                    whole_word: true,
-                };
-                let tab = &mut self.tabs[self.active];
-                if let Ok((src, _)) = search::replace_all(&tab.source, &word, &sug, opts) {
-                    tab.set_source(src, true);
-                }
-                self.spell_cache = None;
-            }
-            if let Some(word) = learn {
-                self.spell.add_custom(&word);
-                spell::save_custom_dictionary(self.spell.custom_words());
-                self.spell_cache = None;
-            }
-            self.show_spell_panel = open;
         }
 
         // 命令面板（Ctrl+P）：命令 + 文件快速打开
@@ -6182,7 +5988,6 @@ mod table_drag_tests {
                             mono: false,
                             strike: false,
                             underline: false,
-                            spell_bad: false,
                         };
                         let tid = app.table_view_id(head, rows, Some(0));
                         let info = app.render_table(ui, tid, head, aligns, rows, &base, pal, fs);
