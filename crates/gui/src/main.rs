@@ -395,6 +395,43 @@ fn find_bar_enter_dir(ui: &egui::Ui, find_resp: &egui::Response, ime_preedit: bo
     }
 }
 
+/// 拖动定位时指针纵坐标相对目标块的位置策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragY {
+    Inside,
+    TopEdge,
+    BottomEdge,
+}
+
+/// 在已渲染阅读块矩形列表 `(块下标, 矩形)` 中按指针 y 选目标阅读块。
+/// 块内命中取该块；块间缝隙、非阅读块区域（不在列表中）与左右页边
+/// 按最近边界吸附；首块之上取首块顶、末块之下取末块底。平局取靠上块。
+fn locate_drag_block(rows: &[(usize, egui::Rect)], pos_y: f32) -> Option<(usize, DragY)> {
+    let first = rows.first()?;
+    let last = rows.last()?;
+    if pos_y < first.1.top() {
+        return Some((first.0, DragY::TopEdge));
+    }
+    if pos_y > last.1.bottom() {
+        return Some((last.0, DragY::BottomEdge));
+    }
+    let mut best: Option<(usize, DragY, f32)> = None;
+    for &(idx, r) in rows {
+        if pos_y >= r.top() && pos_y <= r.bottom() {
+            return Some((idx, DragY::Inside));
+        }
+        let (kind, d) = if pos_y < r.top() {
+            (DragY::TopEdge, r.top() - pos_y)
+        } else {
+            (DragY::BottomEdge, pos_y - r.bottom())
+        };
+        if best.map(|(_, _, bd)| d < bd).unwrap_or(true) {
+            best = Some((idx, kind, d));
+        }
+    }
+    best.map(|(idx, kind, _)| (idx, kind))
+}
+
 /// 块高估算（虚拟化占位）：按 Markdown 文本量估行数。
 /// 实测高度渲染后回填缓存，估算只用于未渲染过的块。
 fn estimate_block_height(block: &Block, content_w: f32, font_size: f32) -> f32 {
@@ -590,6 +627,8 @@ enum Mode {
 
 /// 查找匹配缓存：(标签下标, rev, 查找串, 选项, 匹配字节区间)
 type FindCache = (usize, u64, String, search::SearchOptions, Vec<(usize, usize)>);
+/// 本帧已渲染阅读块的几何信息：(顶层块下标, Label 矩形, galley)
+type ReadingBlockGeom = (usize, egui::Rect, std::sync::Arc<egui::text::Galley>);
 /// 文件树目录缓存条目：(mtime, 条目, canonical, 是否符号链接)
 type SpellCache = ((usize, u64), Vec<(String, usize)>);
 type DirCacheEntry = (Option<SystemTime>, Vec<PathBuf>, Option<PathBuf>, bool);
@@ -693,6 +732,10 @@ struct App {
     reading_cursor: Option<reading::ReadingCursor>,
     /// 查找当前项在阅读态的位置 (块, 起字符, 止字符)
     find_current_range: Option<(usize, usize, usize)>,
+    /// 阅读态鼠标拖选会话进行中（左键按下起点在阅读块内且尚未松开）
+    reading_drag_active: bool,
+    /// 本帧已渲染的阅读块几何，供跨控件拖动时定位指针所在块
+    reading_block_geoms: Vec<ReadingBlockGeom>,
 }
 
 impl App {
@@ -785,6 +828,8 @@ impl App {
             read_only: false,
             reading_cursor: None,
             find_current_range: None,
+            reading_drag_active: false,
+            reading_block_geoms: Vec::new(),
         };
         for p in initial {
             if p.is_dir() {
@@ -1645,27 +1690,11 @@ impl App {
                     }
                 }
             }
-            // 选区高亮
+            // 选区高亮（含跨块起始/中间/末端块）
             if let Some(sel) = self.reading_cursor.and_then(|c| c.selection()) {
                 let len = reading::block_char_len(block);
-                let a = if sel.0 .0 == idx {
-                    Some(sel.0 .1)
-                } else if sel.0 .0 < idx && idx < sel.1 .0 {
-                    Some(0)
-                } else {
-                    None
-                };
-                let b = if sel.1 .0 == idx {
-                    Some(sel.1 .1)
-                } else if idx < sel.1 .0 && sel.0 .0 <= idx {
-                    Some(len)
-                } else {
-                    None
-                };
-                if let (Some(a), Some(b)) = (a, b) {
-                    if a < b {
-                        ranges.push((a, b, pal.selection));
-                    }
+                if let Some((a, b)) = reading::selection_span_for_block(sel, idx, len) {
+                    ranges.push((a, b, pal.selection));
                 }
             }
             if let Some(r) = current_orange {
@@ -1679,6 +1708,8 @@ impl App {
                     .selectable(false)
                     .sense(egui::Sense::click_and_drag()),
             );
+            self.reading_block_geoms
+                .push((idx, resp.rect, galley.clone()));
             // 光标线
             if let Some(cur) = self.reading_cursor {
                 if cur.block == idx {
@@ -1692,27 +1723,97 @@ impl App {
                 }
             }
             if resp.double_clicked() {
+                self.reading_drag_active = false;
                 return true;
             }
-            if resp.drag_started() || resp.clicked() || resp.dragged() {
+            // 左键按下落在本阅读块时立即以按下点建锚并开启跨块拖选会话；
+            // 后续帧的跨块位置更新统一由 update_reading_drag 完成（松开即保留选区）。
+            if ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary)) {
                 if let Some(pos) = resp.interact_pointer_pos() {
-                    let offset = galley.cursor_from_pos(pos - resp.rect.min).index;
-                    if resp.drag_started() || resp.clicked() {
-                        self.reading_cursor = Some(reading::ReadingCursor {
-                            block: idx,
-                            offset,
-                            anchor: Some((idx, offset)),
-                        });
-                    } else if let Some(cur) = &mut self.reading_cursor {
-                        cur.block = idx;
-                        cur.offset = offset;
-                    }
+                    let offset = galley
+                        .cursor_from_pos(pos - resp.rect.min)
+                        .index
+                        .min(reading::block_char_len(block));
+                    self.reading_cursor = Some(reading::ReadingCursor {
+                        block: idx,
+                        offset,
+                        anchor: Some((idx, offset)),
+                    });
+                    self.reading_drag_active = true;
                 }
             }
             false
         } else {
             ui.add(egui::Label::new(job).sense(egui::Sense::click()).wrap())
                 .clicked()
+        }
+    }
+
+    /// 跨块鼠标拖选的帧末更新：用本帧收集的阅读块矩形把指针位置映射到
+    /// (块, 字符偏移)，只动活动端、保留按下时锚点；松开左键结束会话并保留选区。
+    fn update_reading_drag(&mut self, ui: &egui::Ui, viewport_clip: egui::Rect) {
+        if !self.reading_drag_active || self.editing_block.is_some() {
+            self.reading_drag_active = false;
+            return;
+        }
+        if !ui.input(|i| i.pointer.primary_down()) {
+            self.reading_drag_active = false;
+            return;
+        }
+        let pos = ui.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()));
+        let Some(pos) = pos else { return };
+        let rows: Vec<(usize, egui::Rect)> = self
+            .reading_block_geoms
+            .iter()
+            .map(|(i, r, _)| (*i, *r))
+            .collect();
+        let Some((target_idx, y_kind)) = locate_drag_block(&rows, pos.y) else {
+            return;
+        };
+        let Some((_, rect, galley)) = self
+            .reading_block_geoms
+            .iter()
+            .find(|(i, _, _)| *i == target_idx)
+        else {
+            return;
+        };
+        let Some(block) = self.tabs[self.active].doc.blocks.get(target_idx) else {
+            self.reading_drag_active = false;
+            return;
+        };
+        if !reading::is_reading_block(block) {
+            return;
+        }
+        let len = reading::block_char_len(block);
+        let offset = match y_kind {
+            DragY::TopEdge => 0,
+            DragY::BottomEdge => len,
+            DragY::Inside => galley.cursor_from_pos(pos - rect.min).index.min(len),
+        };
+        if let Some(cur) = &mut self.reading_cursor {
+            cur.block = target_idx;
+            cur.offset = offset;
+        } else {
+            self.reading_cursor = Some(reading::ReadingCursor {
+                block: target_idx,
+                offset,
+                anchor: Some((target_idx, offset)),
+            });
+        }
+
+        // 指针贴近视口上下边缘时平滑滚动（不写 scroll_to_block，避免每帧 Align::TOP 跳屏）
+        let edge = 28.0_f32;
+        let speed = 14.0_f32;
+        let dy = if pos.y < viewport_clip.top() + edge {
+            speed
+        } else if pos.y > viewport_clip.bottom() - edge {
+            -speed
+        } else {
+            0.0
+        };
+        if dy != 0.0 {
+            ui.scroll_with_delta(egui::vec2(0.0, dy));
+            ui.ctx().request_repaint();
         }
     }
 
@@ -4439,6 +4540,7 @@ impl eframe::App for App {
                     }
                 }
                 let nblocks = self.tabs[self.active].doc.blocks.len();
+                let viewport_clip = ui.clip_rect();
                 ScrollArea::vertical().show(ui, |ui| {
                     let pad = ((avail - content_w) / 2.0).max(design::SPACE_XXL);
                     if self.typewriter {
@@ -4448,6 +4550,7 @@ impl eframe::App for App {
                         ui.add_space(pad);
                         ui.vertical(|ui| {
                             ui.set_width(content_w);
+                            self.reading_block_geoms.clear();
                             for i in 0..nblocks {
                                 let (is_heading, level) =
                                     match &self.tabs[self.active].doc.blocks[i] {
@@ -4568,6 +4671,7 @@ impl eframe::App for App {
                             if self.typewriter {
                                 ui.add_space(400.0);
                             }
+                            self.update_reading_drag(ui, viewport_clip);
                         });
                     });
                 });
@@ -5327,5 +5431,214 @@ mod find_focus_tests {
         assert_eq!(bg_at(4), Some(orange), "重叠处当前橙色最后写入生效");
         assert_eq!(bg_at(2), Some(blue), "选区非当前项部分仍为蓝底");
         assert_eq!(bg_at(0), Some(orig_bg), "未选中部分保持原背景");
+    }
+}
+
+#[cfg(test)]
+mod reading_drag_tests {
+    use super::*;
+
+    fn raw_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn move_ev(p: egui::Pos2) -> egui::Event {
+        egui::Event::PointerMoved(p)
+    }
+
+    fn btn_ev(p: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn render_frame(app: &mut App, ctx: &egui::Context, events: Vec<egui::Event>) {
+        let mut input = raw_input();
+        input.events = events;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let clip = ui.clip_rect();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    app.reading_block_geoms.clear();
+                    for i in 0..app.tabs[0].doc.blocks.len() {
+                        if app.editing_block != Some(i) {
+                            let block = app.tabs[0].doc.blocks[i].clone();
+                            let clicked = app.render_block(ui, &block, None, Some(i));
+                            if clicked && !app.read_only {
+                                app.start_block_edit(i);
+                            }
+                        }
+                    }
+                    app.update_reading_drag(ui, clip);
+                });
+            });
+        });
+    }
+
+    fn pos_at_char(app: &App, idx: usize, char_idx: usize) -> egui::Pos2 {
+        let (_, rect, galley) = app
+            .reading_block_geoms
+            .iter()
+            .find(|(i, _, _)| *i == idx)
+            .unwrap();
+        galley
+            .pos_from_cursor(egui::text::CCursor::new(char_idx))
+            .translate(rect.min.to_vec2())
+            .left_center()
+    }
+
+    fn app_with_blocks(blocks_src: &str) -> App {
+        let mut app = App::new(Vec::new(), None);
+        app.auto_save = false;
+        app.mode = Mode::Wysiwyg;
+        app.read_only = false;
+        app.tabs = vec![Tab::new(None, blocks_src.to_string())];
+        app.active = 0;
+        app
+    }
+
+    #[test]
+    fn locate_drag_block_gaps_and_edges() {
+        let r0 = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(200.0, 20.0));
+        let r2 = egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(200.0, 60.0));
+        let rows = vec![(0usize, r0), (2usize, r2)];
+        assert_eq!(locate_drag_block(&[], 10.0), None);
+        assert_eq!(locate_drag_block(&rows, -5.0), Some((0, DragY::TopEdge)));
+        assert_eq!(locate_drag_block(&rows, 10.0), Some((0, DragY::Inside)));
+        assert_eq!(locate_drag_block(&rows, 30.0), Some((0, DragY::BottomEdge))); // 平局取上块
+        assert_eq!(locate_drag_block(&rows, 36.0), Some((2, DragY::TopEdge)));
+        assert_eq!(locate_drag_block(&rows, 50.0), Some((2, DragY::Inside)));
+        assert_eq!(locate_drag_block(&rows, 90.0), Some((2, DragY::BottomEdge)));
+    }
+
+    #[test]
+    fn mouse_drag_crosses_blocks_keeps_anchor_and_persists_on_release() {
+        let mut app = app_with_blocks("abcdefgh\n\nijklmnopqr\n\nstuvwxyz\n");
+        let ctx = egui::Context::default();
+        render_frame(&mut app, &ctx, vec![]); // 布局帧拿到矩形
+
+        let start = pos_at_char(&app, 0, 2);
+        let target = pos_at_char(&app, 1, 4);
+
+        render_frame(&mut app, &ctx, vec![move_ev(start), btn_ev(start, true)]);
+        let a_off = app.reading_cursor.unwrap().offset;
+        assert_eq!(app.reading_cursor.unwrap().block, 0);
+        assert_eq!(app.reading_cursor.unwrap().anchor, Some((0, a_off)));
+        assert!(app.reading_drag_active);
+
+        // 一帧内直接移入第二段：锚点不变，活动端进入块 1
+        render_frame(&mut app, &ctx, vec![move_ev(target)]);
+        let cur = app.reading_cursor.unwrap();
+        assert_eq!(cur.block, 1);
+        assert!((cur.offset as i32 - 4).abs() <= 1, "offset={}", cur.offset);
+        assert_eq!(cur.anchor, Some((0, a_off)));
+        let sel = cur.selection().unwrap();
+        assert_eq!(sel.0, (0, a_off));
+        assert_eq!(sel.1 .0, 1);
+
+        // 松开鼠标后再跑两帧：选区不塌缩、拖选状态结束
+        render_frame(&mut app, &ctx, vec![btn_ev(target, false)]);
+        render_frame(&mut app, &ctx, vec![]);
+        assert!(!app.reading_drag_active);
+        assert_eq!(app.reading_cursor.unwrap().selection(), Some(sel));
+        assert_eq!(app.tabs[0].source, "abcdefgh\n\nijklmnopqr\n\nstuvwxyz\n");
+
+        // 鼠标拖选后接力 Shift+ArrowRight：锚点不变、右端扩展 1 字符
+        let mut input = raw_input();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::ArrowRight,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        });
+        let before_end = app.reading_cursor.unwrap().offset;
+        let _ = ctx.run(input, |ctx| {
+            app.handle_reading_keys(ctx, true);
+        });
+        let after = app.reading_cursor.unwrap();
+        assert_eq!(after.anchor, Some((0, a_off)));
+        assert!(after.offset >= before_end, "Shift+Right 应从活动端扩展");
+    }
+
+    #[test]
+    fn mouse_drag_reverse_and_over_non_reading_block() {
+        let md = "第一段文字 abcdef\n\n```\ncode block here\n```\n\n第二段文字 ijkl\n\n第三段文字 mnop\n";
+        let mut app = app_with_blocks(md);
+        let ctx = egui::Context::default();
+        render_frame(&mut app, &ctx, vec![]);
+        // 顶层块下标：0 段、1 代码块、2 段、3 段（段落纯文本含空格/汉字，长度按模型计）
+        assert!(!reading::is_reading_block(&app.tabs[0].doc.blocks[1]));
+
+        // 反向拖动：从块 2 拖到块 0，选区归一化后 sel.0 在块 0
+        let start = pos_at_char(&app, 2, 3);
+        let end = pos_at_char(&app, 0, 2);
+        render_frame(&mut app, &ctx, vec![move_ev(start), btn_ev(start, true)]);
+        render_frame(&mut app, &ctx, vec![move_ev(end)]);
+        render_frame(&mut app, &ctx, vec![btn_ev(end, false)]);
+        let sel = app.reading_cursor.unwrap().selection().unwrap();
+        assert_eq!(sel.0 .0, 0);
+        assert_eq!(sel.1 .0, 2);
+
+        // 正向从块 0 拖过代码块（y 落在代码块区域内）再到块 3
+        render_frame(&mut app, &ctx, vec![]);
+        let start0 = pos_at_char(&app, 0, 1);
+        let over_code_y = {
+            let r0 = app.reading_block_geoms.iter().find(|g| g.0 == 0).unwrap().1;
+            let r2 = app.reading_block_geoms.iter().find(|g| g.0 == 2).unwrap().1;
+            egui::pos2(r0.left() + 30.0, (r0.bottom() + r2.top()) * 0.5)
+        };
+        render_frame(&mut app, &ctx, vec![move_ev(start0), btn_ev(start0, true)]);
+        render_frame(&mut app, &ctx, vec![move_ev(over_code_y)]);
+        let mid = app.reading_cursor.unwrap();
+        assert_ne!(mid.block, 1, "代码块不进入阅读光标块下标");
+        let target3 = pos_at_char(&app, 3, 4);
+        render_frame(&mut app, &ctx, vec![move_ev(target3)]);
+        render_frame(&mut app, &ctx, vec![btn_ev(target3, false)]);
+        let cur = app.reading_cursor.unwrap();
+        assert_eq!(cur.block, 3);
+        assert_eq!(cur.anchor, mid.anchor);
+        assert_eq!(cur.selection().unwrap().1 .0, 3);
+    }
+
+    #[test]
+    fn single_click_collapses_without_entering_block_edit() {
+        let mut app = app_with_blocks("第一段 abcdef\n\n第二段 ghijkl\n");
+        let ctx = egui::Context::default();
+        render_frame(&mut app, &ctx, vec![]);
+
+        let p = pos_at_char(&app, 0, 3);
+        render_frame(&mut app, &ctx, vec![move_ev(p), btn_ev(p, true)]);
+        render_frame(&mut app, &ctx, vec![btn_ev(p, false)]);
+        assert!(!app.reading_drag_active);
+        assert!(app.editing_block.is_none(), "单击阅读块不进块编辑");
+        let cur = app.reading_cursor.unwrap();
+        assert_eq!(cur.selection(), None);
+        assert_eq!(cur.anchor, Some((0, cur.offset)));
+    }
+
+    #[test]
+    fn double_click_still_enters_block_edit_and_clears_reading_state() {
+        let mut app = app_with_blocks("第一段 abcdef\n\n第二段 ghijkl\n");
+        let ctx = egui::Context::default();
+        render_frame(&mut app, &ctx, vec![]);
+
+        let p2 = pos_at_char(&app, 1, 2);
+        render_frame(&mut app, &ctx, vec![move_ev(p2), btn_ev(p2, true)]);
+        render_frame(&mut app, &ctx, vec![btn_ev(p2, false)]);
+        render_frame(&mut app, &ctx, vec![btn_ev(p2, true)]);
+        render_frame(&mut app, &ctx, vec![btn_ev(p2, false)]);
+        assert_eq!(app.editing_block, Some(1), "双击仍应进入该块编辑");
+        assert!(app.reading_cursor.is_none());
+        assert!(!app.reading_drag_active);
     }
 }

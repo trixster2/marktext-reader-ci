@@ -74,6 +74,34 @@ pub fn block_char_len(block: &Block) -> usize {
         .unwrap_or(0)
 }
 
+/// 某阅读块在已归一化选区 `sel`（start <= end，块/字符偏移）中应高亮的
+/// 纯文本字符区间 `[a, b)`；无交集或空区间返回 None。
+/// 覆盖起始块、中间块与末端块（修复末端块因严格 `<` 漏画蓝底的问题）。
+pub fn selection_span_for_block(
+    sel: ((usize, usize), (usize, usize)),
+    idx: usize,
+    len: usize,
+) -> Option<(usize, usize)> {
+    if idx < sel.0 .0 || idx > sel.1 .0 {
+        return None;
+    }
+    let a = if sel.0 .0 == idx {
+        sel.0 .1.min(len)
+    } else {
+        0
+    };
+    let b = if sel.1 .0 == idx {
+        sel.1 .1.min(len)
+    } else {
+        len
+    };
+    if a < b {
+        Some((a, b))
+    } else {
+        None
+    }
+}
+
 fn prev_reading_block(blocks: &[Block], from: usize) -> Option<usize> {
     (0..from).rev().find(|&i| is_reading_block(&blocks[i]))
 }
@@ -456,6 +484,42 @@ mod tests {
         ];
         assert!(merge_with_prev(&blocks, ReadingCursor::new(2, 0)).is_none());
         assert!(merge_with_prev(&blocks, ReadingCursor::new(2, 1)).is_none());
+    }
+
+    #[test]
+    fn selection_span_covers_start_middle_and_end_blocks() {
+        assert_eq!(
+            selection_span_for_block(((0, 2), (0, 5)), 0, 10),
+            Some((2, 5))
+        );
+        assert_eq!(selection_span_for_block(((0, 2), (0, 5)), 1, 10), None);
+        // 跨两块：末端块 idx=1 也要出 [0, 3)
+        assert_eq!(
+            selection_span_for_block(((0, 2), (1, 3)), 0, 10),
+            Some((2, 10))
+        );
+        assert_eq!(
+            selection_span_for_block(((0, 2), (1, 3)), 1, 10),
+            Some((0, 3))
+        );
+        assert_eq!(selection_span_for_block(((0, 2), (1, 3)), 2, 10), None);
+        // 跨三块：中间块整段 [0, 10)，末端块 [0, 1)
+        assert_eq!(
+            selection_span_for_block(((0, 2), (2, 1)), 1, 10),
+            Some((0, 10))
+        );
+        assert_eq!(
+            selection_span_for_block(((0, 2), (2, 1)), 2, 10),
+            Some((0, 1))
+        );
+        // 末端块偏移 0、偏移越界钳制、空块
+        assert_eq!(selection_span_for_block(((0, 2), (1, 0)), 1, 10), None);
+        assert_eq!(
+            selection_span_for_block(((0, 2), (1, 99)), 1, 10),
+            Some((0, 10))
+        );
+        assert_eq!(selection_span_for_block(((0, 20), (1, 3)), 0, 10), None);
+        assert_eq!(selection_span_for_block(((0, 0), (1, 3)), 1, 0), None);
     }
 
     #[test]
