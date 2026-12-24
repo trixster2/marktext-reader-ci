@@ -349,6 +349,52 @@ fn apply_pending_cursor(
     ui.scroll_to_rect(rect, Some(egui::Align::Center));
 }
 
+/// 查找输入框统一配置：return_key(None) 防止单行 TextEdit 先 surrender_focus，
+/// 否则调用方随后检查 has_focus() 必为 false（回车不跳转且丢焦点的根因）。
+fn find_input(text: &mut String) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text)
+        .id(egui::Id::new("find-input"))
+        .return_key(None)
+}
+
+/// 查找框回车处理：查找框聚焦且本帧按下 Enter 时返回跳转方向（-1/+1），
+/// 并从 input events 消费掉 Enter，避免穿透给阅读态分块或获得焦点的按钮。
+/// 组字（IME preedit）期间只消费不跳转，避免拼音选字误触发查找。
+fn find_bar_enter_dir(ui: &egui::Ui, find_resp: &egui::Response, ime_preedit: bool) -> Option<i32> {
+    // Shift 取 Enter 事件自身携带的 modifiers（与 TextEdit 事件过滤同口径）
+    let enter_shift = ui.input(|i| {
+        i.events.iter().find_map(|e| match e {
+            egui::Event::Key {
+                key: egui::Key::Enter,
+                pressed: true,
+                modifiers,
+                ..
+            } => Some(modifiers.shift),
+            _ => None,
+        })
+    });
+    let (Some(shift), true) = (enter_shift, find_resp.has_focus()) else {
+        return None;
+    };
+    ui.input_mut(|i| {
+        i.events.retain(|e| {
+            !matches!(
+                e,
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    pressed: true,
+                    ..
+                }
+            )
+        });
+    });
+    if ime_preedit {
+        None
+    } else {
+        Some(if shift { -1 } else { 1 })
+    }
+}
+
 /// 块高估算（虚拟化占位）：按 Markdown 文本量估行数。
 /// 实测高度渲染后回填缓存，估算只用于未渲染过的块。
 fn estimate_block_height(block: &Block, content_w: f32, font_size: f32) -> f32 {
@@ -1575,7 +1621,8 @@ impl App {
         let reading_idx = top_idx.filter(|_| reading::is_reading_block(block));
         if let Some(idx) = reading_idx {
             let mut ranges: Vec<(usize, usize, Color32)> = vec![];
-            // 查找高亮（全部匹配淡黄，当前项橙色）
+            let mut current_orange: Option<(usize, usize, Color32)> = None;
+            // 查找高亮：全部匹配淡黄先铺；当前项橙色最后铺，避免被蓝色选区盖掉
             if self.show_find && !self.find_text.is_empty() {
                 let plain = reading::text_inlines(block)
                     .map(inlines_plain)
@@ -1593,11 +1640,8 @@ impl App {
                 }
                 if let Some((fb, fa, fb2)) = self.find_current_range {
                     if fb == idx {
-                        ranges.push((
-                            fa,
-                            fb2,
-                            Color32::from_rgba_unmultiplied(255, 145, 0, 170),
-                        ));
+                        current_orange =
+                            Some((fa, fb2, Color32::from_rgba_unmultiplied(255, 145, 0, 215)));
                     }
                 }
             }
@@ -1623,6 +1667,9 @@ impl App {
                         ranges.push((a, b, pal.selection));
                     }
                 }
+            }
+            if let Some(r) = current_orange {
+                ranges.push(r);
             }
             apply_job_highlights(&mut job, &ranges);
             job.wrap.max_width = ui.available_width();
@@ -2442,6 +2489,7 @@ impl App {
         let src = doc.to_markdown();
         tab.set_source(src, true);
         self.reading_cursor = Some(cursor);
+        self.find_current_range = None;
         self.tabs[self.active].scroll_to_block = Some(cursor.block);
     }
 
@@ -2786,11 +2834,13 @@ impl App {
     }
 
     /// 查找跳转：dir=+1 下一个 / -1 上一个，循环。源码模式选区高亮定位；
-    /// 阅读态滚动到近似块（按空行分块估算）并记住选区，切源码即定位。
+    /// 阅读态非正则/非全词时按 AST 纯文本匹配落当前项区间并高亮橙色，
+    /// 正则/全词或无精确对应项时退回空行估算滚动块。
     fn find_jump(&mut self, dir: i32) {
         let matches = self.find_matches();
         if matches.is_empty() {
             self.find_current = None;
+            self.find_current_range = None;
             return;
         }
         let cur = match self.find_current {
@@ -2805,7 +2855,12 @@ impl App {
         let src = &self.tabs[self.active].source;
         let sel = (byte_to_char(src, b0), byte_to_char(src, b1));
         self.source_selection = Some(sel);
-        self.pending_source_cursor = Some(sel);
+        // 只在源码模式挂起编辑框光标定位，避免阅读态跳转残留到下次切源码时抢焦点
+        if self.mode == Mode::Source {
+            self.pending_source_cursor = Some(sel);
+        } else {
+            self.pending_source_cursor = None;
+        }
         if self.mode == Mode::Wysiwyg {
             // 非正则/非全词时用 AST 纯文本匹配精确定位到块+字符区间，
             // 阅读态高亮当前项并落光标；正则/全词退回空行估算块。
@@ -2864,6 +2919,7 @@ impl App {
         match search::replace_at(&tab.source, &self.find_text, &self.replace_text, opts, idx) {
             Ok((src, n)) if n > 0 => {
                 tab.set_source(src, true);
+                self.find_current_range = None;
                 // 替换后匹配表已变：当前下标指向原下一处（钳制在 find_jump 处理）
                 self.find_current = Some(idx);
                 let total = self.find_matches().len();
@@ -3095,6 +3151,7 @@ impl eframe::App for App {
                 self.editing_block = None; // Esc 取消块编辑
             } else if self.show_find {
                 self.show_find = false;
+                self.find_current_range = None;
             } else if self.command_open {
                 self.command_open = false;
             }
@@ -4186,8 +4243,7 @@ impl eframe::App for App {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(s.find);
                         let find_resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.find_text)
-                                .id(egui::Id::new("find-input"))
+                            find_input(&mut self.find_text)
                                 .desired_width(design::FIND_INPUT_WIDTH)
                                 .hint_text(s.search_ph),
                         );
@@ -4197,13 +4253,11 @@ impl eframe::App for App {
                         }
                         if find_resp.changed() {
                             self.find_current = None;
+                            self.find_current_range = None;
                         }
                         // Enter 下一个 / Shift+Enter 上一个（查找框聚焦时）
-                        if find_resp.has_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                        {
-                            let shift = ui.input(|i| i.modifiers.shift);
-                            self.find_jump(if shift { -1 } else { 1 });
+                        if let Some(dir) = find_bar_enter_dir(ui, &find_resp, self.ime_preedit) {
+                            self.find_jump(dir);
                         }
                         ui.label(s.replace);
                         ui.add(
@@ -4216,6 +4270,7 @@ impl eframe::App for App {
                             || ui.checkbox(&mut self.search_regex, s.regex).changed()
                         {
                             self.find_current = None;
+                            self.find_current_range = None;
                         }
                         let opts = self.search_options();
                         // 当前项/总数（匹配表走缓存，不每帧全文扫）
@@ -4265,6 +4320,7 @@ impl eframe::App for App {
                                 Ok((src, n)) if n > 0 => {
                                     tab.set_source(src, true);
                                     self.find_current = None;
+                                    self.find_current_range = None;
                                     self.status = format!("{n}");
                                 }
                                 Ok(_) => {}
@@ -4276,6 +4332,7 @@ impl eframe::App for App {
                         }
                         if nav_btn(ui, "✕") {
                             self.show_find = false;
+                            self.find_current_range = None;
                         }
                     });
                 });
@@ -5037,5 +5094,238 @@ mod data_protection_tests {
         assert!(rebuilt.contains("改过的第二段  \n"), "{rebuilt:?}");
         assert_eq!(trim_trailing_newlines("foo  \r\n\n"), "foo  ");
         assert_eq!(trim_trailing_newlines("foo\n\n"), "foo");
+    }
+}
+
+#[cfg(test)]
+mod find_focus_tests {
+    use super::*;
+
+    fn raw_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn key_ev(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn test_app(src: &str, query: &str) -> App {
+        let mut app = App::new(Vec::new(), None);
+        app.auto_save = false;
+        app.mode = Mode::Wysiwyg;
+        app.show_find = true;
+        app.tabs = vec![Tab::new(None, src.to_string())];
+        app.active = 0;
+        app.find_text = query.to_string();
+        app
+    }
+
+    #[test]
+    fn find_bar_enter_keeps_focus_and_consumes_event() {
+        let ctx = egui::Context::default();
+        let mut text = "foo".to_string();
+        let find_id = egui::Id::new("find-input");
+
+        let _ = ctx.run(raw_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                find_input(&mut text).show(ui).response.request_focus();
+            });
+        });
+        assert_eq!(ctx.memory(|m| m.focused()), Some(find_id));
+
+        let mut input = raw_input();
+        input
+            .events
+            .push(key_ev(egui::Key::Enter, egui::Modifiers::NONE));
+        let mut dir = None;
+        let mut has_focus_after_add = false;
+        let mut enter_still_in_events = true;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let resp = ui.add(find_input(&mut text));
+                has_focus_after_add = resp.has_focus();
+                dir = find_bar_enter_dir(ui, &resp, false);
+                enter_still_in_events = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            });
+        });
+        assert!(has_focus_after_add, "Enter 后查找框应仍持有焦点");
+        assert_eq!(dir, Some(1));
+        assert!(!enter_still_in_events, "Enter 事件应已被消费");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(find_id), "下一帧焦点不丢");
+    }
+
+    #[test]
+    fn find_bar_shift_enter_and_ime_guard() {
+        let ctx = egui::Context::default();
+        let mut text = "foo".to_string();
+        let find_id = egui::Id::new("find-input");
+
+        let _ = ctx.run(raw_input(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                find_input(&mut text).show(ui).response.request_focus();
+            });
+        });
+
+        let mut shift_input = raw_input();
+        shift_input
+            .events
+            .push(key_ev(egui::Key::Enter, egui::Modifiers::SHIFT));
+        let mut shift_dir = None;
+        let _ = ctx.run(shift_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let resp = ui.add(find_input(&mut text));
+                shift_dir = find_bar_enter_dir(ui, &resp, false);
+            });
+        });
+        assert_eq!(shift_dir, Some(-1));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(find_id));
+
+        let mut ime_input = raw_input();
+        ime_input
+            .events
+            .push(key_ev(egui::Key::Enter, egui::Modifiers::NONE));
+        let mut ime_dir = Some(99);
+        let mut ime_consumed = false;
+        let _ = ctx.run(ime_input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let resp = ui.add(find_input(&mut text));
+                ime_dir = find_bar_enter_dir(ui, &resp, true);
+                ime_consumed = !ui.input(|i| i.key_pressed(egui::Key::Enter));
+            });
+        });
+        assert_eq!(ime_dir, None);
+        assert!(ime_consumed);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(find_id));
+    }
+
+    #[test]
+    fn find_enter_navigation_and_backspace_only_edit_find_text() {
+        let src = "alpha foo\n\nbeta foo\n\ngamma foo\n\ndelta foo\n";
+        let mut app = test_app(src, "foo");
+        let ctx = egui::Context::default();
+        let find_id = egui::Id::new("find-input");
+
+        let _ = ctx.run(raw_input(), |ctx| {
+            egui::TopBottomPanel::top("findbar").show(ctx, |ui| {
+                let resp = ui.add(find_input(&mut app.find_text));
+                resp.request_focus();
+            });
+        });
+
+        let steps = [
+            (egui::Modifiers::NONE, 0usize),
+            (egui::Modifiers::NONE, 1usize),
+            (egui::Modifiers::SHIFT, 0usize),
+            (egui::Modifiers::SHIFT, 3usize),
+        ];
+        for (modifiers, expected_idx) in steps {
+            let mut input = raw_input();
+            input.events.push(key_ev(egui::Key::Enter, modifiers));
+            let _ = ctx.run(input, |ctx| {
+                egui::TopBottomPanel::top("findbar").show(ctx, |ui| {
+                    let resp = ui.add(find_input(&mut app.find_text));
+                    if let Some(dir) = find_bar_enter_dir(ui, &resp, app.ime_preedit) {
+                        app.find_jump(dir);
+                    }
+                });
+            });
+            assert_eq!(app.find_current, Some(expected_idx), "mods={modifiers:?}");
+            assert_eq!(
+                ctx.memory(|m| m.focused()),
+                Some(find_id),
+                "每次跳转后焦点必须留在查找框"
+            );
+        }
+        assert_eq!(app.find_current_range, Some((3, 6, 9)));
+        assert_eq!(app.tabs[0].source, src, "在查找框按回车不得改文档");
+
+        let mut bs = raw_input();
+        bs.events
+            .push(key_ev(egui::Key::Backspace, egui::Modifiers::NONE));
+        let mut changed_cleared = false;
+        let _ = ctx.run(bs, |ctx| {
+            egui::TopBottomPanel::top("findbar").show(ctx, |ui| {
+                let resp = ui.add(find_input(&mut app.find_text));
+                if resp.changed() {
+                    app.find_current = None;
+                    app.find_current_range = None;
+                    changed_cleared = true;
+                }
+            });
+        });
+        assert!(
+            changed_cleared,
+            "Backspace 应由查找框 TextEdit 消费并触发 changed"
+        );
+        assert_eq!(app.find_text, "fo");
+        assert_eq!(app.find_current, None);
+        assert_eq!(app.find_current_range, None);
+        assert_eq!(app.tabs[0].source, src);
+    }
+
+    #[test]
+    fn find_jump_ranges_pending_cursor_and_highlight_order() {
+        let src = "alpha foo\n\nbeta foo\n\ngamma foo\n\ndelta foo\n";
+        let mut app = test_app(src, "foo");
+        app.find_jump(1);
+        assert_eq!(app.find_current, Some(0));
+        assert_eq!(app.find_current_range, Some((0, 6, 9)));
+        assert!(
+            app.pending_source_cursor.is_none(),
+            "阅读态不残留源码定位焦点"
+        );
+
+        app.mode = Mode::Source;
+        app.find_jump(1);
+        assert_eq!(app.find_current, Some(1));
+        assert!(
+            app.pending_source_cursor.is_some(),
+            "源码模式照常定位源码选区"
+        );
+        app.mode = Mode::Wysiwyg;
+        app.find_jump(1);
+        assert!(
+            app.pending_source_cursor.is_none(),
+            "切回阅读态清掉旧 pending"
+        );
+
+        let blocks = app.tabs[0].doc.blocks.clone();
+        app.apply_reading_blocks(blocks, reading::ReadingCursor::new(0, 0));
+        assert!(app.find_current_range.is_none());
+
+        let orange = Color32::from_rgba_unmultiplied(255, 145, 0, 215);
+        let blue = Color32::from_rgb(180, 215, 255);
+        let yellow = Color32::from_rgba_unmultiplied(255, 213, 79, 110);
+        let mut job = LayoutJob::simple(
+            "中文 foo 与 foo".to_string(),
+            FontId::proportional(16.0),
+            Color32::BLACK,
+            400.0,
+        );
+        let orig_bg = job.sections[0].format.background;
+        let ranges = vec![(3, 6, yellow), (1, 8, blue), (3, 6, orange)];
+        apply_job_highlights(&mut job, &ranges);
+        let bg_at = |char_idx: usize| {
+            let b = char_to_byte("中文 foo 与 foo", char_idx);
+            job.sections
+                .iter()
+                .find(|s| s.byte_range.contains(&b))
+                .map(|s| s.format.background)
+        };
+        assert_eq!(bg_at(4), Some(orange), "重叠处当前橙色最后写入生效");
+        assert_eq!(bg_at(2), Some(blue), "选区非当前项部分仍为蓝底");
+        assert_eq!(bg_at(0), Some(orig_bg), "未选中部分保持原背景");
     }
 }
