@@ -6021,8 +6021,8 @@ mod table_drag_tests {
         assert!(w2.iter().all(|&x| x >= comfort - 0.5), "每列不小于舒适宽: {w2:?}");
 
         // 12 列超宽表保不住舒适宽时才横向滚动，且不低于最小列宽
-        let cols = std::iter::repeat(long).take(12).collect::<Vec<_>>().join(" | ");
-        let seps = std::iter::repeat("---").take(12).collect::<Vec<_>>().join(" | ");
+        let cols = std::iter::repeat_n(long, 12).collect::<Vec<_>>().join(" | ");
+        let seps = std::iter::repeat_n("---", 12).collect::<Vec<_>>().join(" | ");
         let ultra_src = format!("| {cols} |\n| {seps} |\n");
         let mut app3 = app_with_table(&ultra_src);
         let ctx3 = egui::Context::default();
