@@ -6,6 +6,7 @@
 mod design;
 mod highlight;
 mod i18n;
+mod math_render;
 mod pandoc;
 mod pdf;
 mod prefs;
@@ -18,7 +19,7 @@ mod web;
 use eframe::egui::{
     self, text::LayoutJob, Color32, FontFamily, FontId, RichText, ScrollArea, TextFormat,
 };
-use highlight::{highlight, math_pretty, CodeColors};
+use highlight::{highlight, CodeColors};
 use i18n::{strings, Lang};
 use reader_core::model::{inlines_plain, Align, Block, Document, FootnoteDef, Inline};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -729,6 +730,7 @@ struct App {
     reading_drag_active: bool,
     /// 本帧已渲染的阅读块几何，供跨控件拖动时定位指针所在块
     reading_block_geoms: Vec<ReadingBlockGeom>,
+    math_renderer: math_render::MathRenderer,
     /// 表格手动列宽（纯视图内存状态，绝不写入 source / 标 dirty）
     table_widths: HashMap<egui::Id, Vec<f32>>,
     /// 表格自然宽度与 galley/行高缓存（有界，防内存膨胀）
@@ -859,6 +861,7 @@ impl App {
             find_current_range: None,
             reading_drag_active: false,
             reading_block_geoms: Vec::new(),
+            math_renderer: math_render::MathRenderer::default(),
             table_widths: HashMap::new(),
             table_caches: HashMap::new(),
         };
@@ -1407,6 +1410,7 @@ fn save_recent(recent: &[PathBuf]) {
 }
 
 // ---------- 行内渲染 ----------
+#[derive(Clone)]
 struct InlineStyle {
     size: f32,
     /// 行高倍率（正文用偏好值，标题 1.2）。旧版偏好行高从未作用到文字排版。
@@ -1482,11 +1486,11 @@ fn inlines_job(
             ),
             Inline::Math(m) => {
                 let st = InlineStyle {
-                    italic: true,
-                    color: pal.accent,
+                    italic: false,
+                    color: pal.text,
                     ..copy_style(base)
                 };
-                append(job, &math_pretty(m), &st);
+                append(job, &math_render::math_plain_approx(m), &st);
             }
             Inline::FootnoteRef(id) => {
                 let st = InlineStyle {
@@ -1978,12 +1982,19 @@ impl App {
                         } else {
                             copy_style(base)
                         };
-                        let mut job = LayoutJob::default();
-                        inlines_job(inls, &style, pal, &mut job);
-                        job.wrap.max_width = (col_w - 2.0 * CELL_PAD_X - 2.0).max(24.0);
-                        let g = ui.fonts(|f| f.layout_job(job));
-                        max_h = max_h.max(g.size().y);
-                        new_galleys.push(Some(g));
+                        let inner_w = (col_w - 2.0 * CELL_PAD_X - 2.0).max(24.0);
+                        if math_render::has_inline_math(inls) {
+                            let mh = self.math_renderer.measure_inline_cell(ui, inls, &style, pal, inner_w);
+                            max_h = max_h.max(mh);
+                            new_galleys.push(None);
+                        } else {
+                            let mut job = LayoutJob::default();
+                            inlines_job(inls, &style, pal, &mut job);
+                            job.wrap.max_width = inner_w;
+                            let g = ui.fonts(|f| f.layout_job(job));
+                            max_h = max_h.max(g.size().y);
+                            new_galleys.push(Some(g));
+                        }
                     } else {
                         new_galleys.push(None);
                     }
@@ -2067,6 +2078,42 @@ impl App {
                     let row_top = origin.y + row_heights[..r].iter().sum::<f32>();
                     let rh = row_heights.get(r).copied().unwrap_or(header_h);
                     for c in 0..n_cols {
+                        let Some(cell_inls): Option<&[Inline]> = (if r == 0 {
+                            head.get(c).map(|v| v.as_slice())
+                        } else {
+                            rows.get(r - 1).and_then(|row| row.get(c)).map(|v| v.as_slice())
+                        }) else {
+                            continue;
+                        };
+                        let clip = egui::Rect::from_min_max(
+                            egui::pos2(origin.x + col_starts[c], row_top),
+                            egui::pos2(origin.x + col_starts[c + 1], row_top + rh),
+                        );
+                        if math_render::has_inline_math(cell_inls) {
+                            let style = if r == 0 {
+                                InlineStyle {
+                                    bold: true,
+                                    ..copy_style(base)
+                                }
+                            } else {
+                                copy_style(base)
+                            };
+                            let inner_left = origin.x + col_starts[c] + CELL_PAD_X;
+                            let inner_w = (widths[c] - 2.0 * CELL_PAD_X).max(1.0);
+                            let align = aligns.get(c).copied().unwrap_or(Align::None);
+                            self.math_renderer.paint_inline_cell(
+                                ui,
+                                clip,
+                                inner_left,
+                                row_top + CELL_PAD_Y,
+                                inner_w,
+                                align,
+                                cell_inls,
+                                &style,
+                                pal,
+                            );
+                            continue;
+                        }
                         let Some(Some(g)) = galleys.get(r * n_cols + c) else {
                             continue;
                         };
@@ -2079,10 +2126,6 @@ impl App {
                             _ => 0.0,
                         };
                         let pos = egui::pos2(inner_left + dx, row_top + CELL_PAD_Y);
-                        let clip = egui::Rect::from_min_max(
-                            egui::pos2(origin.x + col_starts[c], row_top),
-                            egui::pos2(origin.x + col_starts[c + 1], row_top + rh),
-                        );
                         painter
                             .with_clip_rect(clip)
                             .galley(pos, g.clone(), pal.text);
@@ -2288,7 +2331,20 @@ impl App {
                     pal,
                     &mut job,
                 );
-                clicked = self.render_text_block(ui, job, block, top_idx);
+                if math_render::has_inline_math(inlines) {
+                    let heading_st = InlineStyle {
+                        size,
+                        line_height: 1.2,
+                        bold: true,
+                        color: pal.heading,
+                        ..copy_style(&base)
+                    };
+                    clicked = self
+                        .math_renderer
+                        .render_inline_flow(ui, inlines, &heading_st, pal);
+                } else {
+                    clicked = self.render_text_block(ui, job, block, top_idx);
+                }
                 if *level <= 2 {
                     ui.separator();
                 }
@@ -2302,7 +2358,11 @@ impl App {
                     pal,
                     &mut job,
                 );
-                clicked = self.render_text_block(ui, job, block, top_idx);
+                if math_render::has_inline_math(inlines) {
+                    clicked = self.math_renderer.render_inline_flow(ui, inlines, &base, pal);
+                } else {
+                    clicked = self.render_text_block(ui, job, block, top_idx);
+                }
                 for i in inlines {
                     if let Inline::Image { dest, alt, .. } = i {
                         self.render_image(ui, dest, &inlines_plain(alt), base_dir);
@@ -2347,21 +2407,9 @@ impl App {
                     .clicked();
             }
             Block::MathBlock(m) => {
-                egui::Frame::NONE
-                    .fill(pal.code_bg)
-                    .corner_radius(design::RADIUS_CARD)
-                    .inner_margin(egui::Margin::same(design::SPACE_M as i8))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(s.math).small().color(pal.muted));
-                        ui.vertical_centered(|ui| {
-                            ui.label(
-                                RichText::new(math_pretty(m))
-                                    .size(fs * 1.15)
-                                    .italics()
-                                    .color(pal.text),
-                            );
-                        });
-                    });
+                clicked = self
+                    .math_renderer
+                    .render_display_block(ui, m, fs * 1.15, pal, s.math);
             }
             Block::Diagram { kind, code } => {
                 egui::Frame::NONE
