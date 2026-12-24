@@ -12,6 +12,7 @@ mod prefs;
 mod reading;
 mod search;
 mod spell;
+mod table_view;
 mod themes;
 mod web;
 
@@ -20,7 +21,7 @@ use eframe::egui::{
 };
 use highlight::{highlight, math_pretty, CodeColors};
 use i18n::{strings, Lang};
-use reader_core::model::{inlines_plain, Block, Document, FootnoteDef, Inline};
+use reader_core::model::{inlines_plain, Align, Block, Document, FootnoteDef, Inline};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
@@ -736,7 +737,49 @@ struct App {
     reading_drag_active: bool,
     /// 本帧已渲染的阅读块几何，供跨控件拖动时定位指针所在块
     reading_block_geoms: Vec<ReadingBlockGeom>,
+    /// 表格手动列宽（纯视图内存状态，绝不写入 source / 标 dirty）
+    table_widths: HashMap<egui::Id, Vec<f32>>,
+    /// 表格自然宽度与 galley/行高缓存（有界，防内存膨胀）
+    table_caches: HashMap<egui::Id, TableViewCache>,
 }
+
+/// 表格视图缓存：空闲帧直接复用 galley 与行高，不重排文本。
+struct TableViewCache {
+    rev: u64,
+    fs_bits: u32,
+    natural: Vec<f32>,
+    laid_out: bool,
+    l_fs_bits: u32,
+    l_theme: usize,
+    l_widths_q: Vec<u32>,
+    l_row_count: usize,
+    galleys: Vec<Option<std::sync::Arc<egui::text::Galley>>>,
+    row_heights: Vec<f32>,
+}
+
+impl Default for TableViewCache {
+    fn default() -> Self {
+        Self {
+            rev: u64::MAX,
+            fs_bits: 0,
+            natural: Vec::new(),
+            laid_out: false,
+            l_fs_bits: 0,
+            l_theme: usize::MAX,
+            l_widths_q: Vec::new(),
+            l_row_count: usize::MAX,
+            galleys: Vec::new(),
+            row_heights: Vec::new(),
+        }
+    }
+}
+
+#[allow(dead_code)] // 返回值主要供测试与调用方扩展读取几何信息
+struct TableRenderInfo {
+    rect: egui::Rect,
+    widths: Vec<f32>,
+}
+
 
 impl App {
     fn new(initial: Vec<PathBuf>, screenshot_path: Option<PathBuf>) -> Self {
@@ -830,6 +873,8 @@ impl App {
             find_current_range: None,
             reading_drag_active: false,
             reading_block_geoms: Vec::new(),
+            table_widths: HashMap::new(),
+            table_caches: HashMap::new(),
         };
         for p in initial {
             if p.is_dir() {
@@ -1818,6 +1863,473 @@ impl App {
     }
 
     /// 渲染一个块（所见即所得视图）。返回是否被点击（进入块编辑）。
+    /// 稳定表格视图 ID：顶层块用块下标（滚动/拖宽时不变），嵌套表用表头内容哈希。
+    fn table_view_id(
+        &self,
+        head: &[Vec<Inline>],
+        rows: &[Vec<Vec<Inline>>],
+        top_idx: Option<usize>,
+    ) -> egui::Id {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.active.hash(&mut h);
+        top_idx.hash(&mut h);
+        if top_idx.is_none() {
+            for c in head {
+                inlines_plain(c).hash(&mut h);
+            }
+            rows.len().hash(&mut h);
+        }
+        egui::Id::new(("table-view", h.finish()))
+    }
+
+    /// 自绘表格 + IDE 风格视图宽度调整：
+    /// - 最小列宽防逐字竖排；窄表默认铺满视图；宽表保持自然列宽并表内横滚；
+    /// - 拖列分隔线调单列宽（双击自适应），拖右边缘或右下把手按比例调整表总宽；
+    /// - 所有宽度仅存内存 `table_widths`，绝不修改 tab.source / dirty / rev；
+    /// - galley 与行高按 (rev, 字号, 主题, 量化列宽) 缓存，空闲帧零文本重排。
+    #[allow(clippy::too_many_arguments)]
+    fn render_table(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: egui::Id,
+        head: &[Vec<Inline>],
+        aligns: &[Align],
+        rows: &[Vec<Vec<Inline>>],
+        base: &InlineStyle,
+        pal: Palette,
+        fs: f32,
+    ) -> TableRenderInfo {
+        use table_view::{CELL_PAD_X, CELL_PAD_Y};
+
+        let n_cols = table_view::column_count(head.len(), rows.iter().map(|r| r.len()));
+        let avail_w = ui.available_width().max(160.0);
+        if n_cols == 0 {
+            let (rect, _) = ui.allocate_exact_size(egui::Vec2::ZERO, egui::Sense::hover());
+            return TableRenderInfo {
+                rect,
+                widths: Vec::new(),
+            };
+        }
+        let min_w = table_view::min_col_width(fs);
+        let fs_bits = fs.to_bits();
+        let rev = self.tabs.get(self.active).map(|t| t.rev).unwrap_or(0);
+
+        // 1. 自然宽度缓存（仅在 rev / 字号 / 列数变化时重算纯文本估算）
+        let need_nat = match self.table_caches.get(&id) {
+            Some(c) => c.rev != rev || c.fs_bits != fs_bits || c.natural.len() != n_cols,
+            None => true,
+        };
+        if need_nat {
+            if self.table_caches.len() >= 24 && !self.table_caches.contains_key(&id) {
+                self.table_caches.clear();
+            }
+            let head_txt: Vec<String> = head.iter().map(|c| inlines_plain(c)).collect();
+            let row_txt: Vec<Vec<String>> = rows
+                .iter()
+                .map(|r| r.iter().map(|c| inlines_plain(c)).collect())
+                .collect();
+            let nat = table_view::natural_widths(&head_txt, &row_txt, fs);
+            let entry = self.table_caches.entry(id).or_default();
+            entry.rev = rev;
+            entry.fs_bits = fs_bits;
+            entry.natural = nat;
+            entry.laid_out = false;
+        }
+        let natural = self
+            .table_caches
+            .get(&id)
+            .map(|c| c.natural.clone())
+            .unwrap_or_else(|| vec![min_w; n_cols]);
+
+        // 2. 当前宽度（手动视图态优先，否则自动铺满）
+        let manual_valid = self
+            .table_widths
+            .get(&id)
+            .map(|w| w.len() == n_cols)
+            .unwrap_or(false);
+        let mut is_custom = manual_valid;
+        let mut widths = if manual_valid {
+            self.table_widths[&id].clone()
+        } else {
+            table_view::initial_widths(&natural, avail_w, fs)
+        };
+        for w in &mut widths {
+            *w = (*w).max(min_w);
+        }
+
+        // 自定义后提供轻量操作条（普通自动态不占额外垂直空间）
+        if is_custom {
+            let mut want_reset = false;
+            let mut want_fill = false;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(if self.lang == Lang::Zh {
+                        format!("自定义表格宽度（仅视图，不改文件）· 共 {} 列", n_cols)
+                    } else {
+                        format!("Custom view width (file unchanged) · {n_cols} cols")
+                    })
+                    .small()
+                    .color(pal.muted),
+                );
+                if ui
+                    .small_button(if self.lang == Lang::Zh {
+                        "重置宽度"
+                    } else {
+                        "Reset"
+                    })
+                    .clicked()
+                {
+                    want_reset = true;
+                }
+                if ui
+                    .small_button(if self.lang == Lang::Zh {
+                        "铺满视图"
+                    } else {
+                        "Fit view"
+                    })
+                    .clicked()
+                {
+                    want_fill = true;
+                }
+            });
+            if want_reset {
+                self.table_widths.remove(&id);
+                widths = table_view::initial_widths(&natural, avail_w, fs);
+                is_custom = false;
+                ui.ctx().request_repaint();
+            } else if want_fill {
+                let cur: f32 = widths.iter().sum();
+                table_view::resize_total(&mut widths, (avail_w - 2.0) - cur, min_w);
+                self.table_widths.insert(id, widths.clone());
+                ui.ctx().request_repaint();
+            }
+        }
+
+        let total_w: f32 = widths.iter().sum();
+        let table_h_est: f32 = (rows.len() + 1) as f32 * (fs * self.line_height + 2.0 * CELL_PAD_Y);
+
+        // 3. galley 与行高（量化到 1px 列宽缓存；拖动帧只重排一次，静止帧完全复用）
+        let widths_q: Vec<u32> = widths.iter().map(|w| w.round().max(1.0) as u32).collect();
+        let rebuild = match self.table_caches.get(&id) {
+            Some(c) => {
+                !c.laid_out
+                    || c.l_fs_bits != fs_bits
+                    || c.l_theme != self.theme_idx
+                    || c.l_row_count != rows.len() + 1
+                    || c.l_widths_q != widths_q
+            }
+            None => true,
+        };
+        if rebuild {
+            let line_h = self.line_height;
+            let theme_idx = self.theme_idx;
+            let spell_ref = if self.spell_enabled && !self.spell_no_underline {
+                Some(&self.spell)
+            } else {
+                None
+            };
+            let mut new_galleys: Vec<Option<std::sync::Arc<egui::text::Galley>>> =
+                Vec::with_capacity((rows.len() + 1) * n_cols);
+            let mut new_heights: Vec<f32> = Vec::with_capacity(rows.len() + 1);
+            for r in 0..=rows.len() {
+                let mut max_h = 0.0_f32;
+                for (c, &col_w) in widths.iter().enumerate().take(n_cols) {
+                    let cell: Option<&[Inline]> = if r == 0 {
+                        head.get(c).map(|v| v.as_slice())
+                    } else {
+                        rows.get(r - 1)
+                            .and_then(|row| row.get(c))
+                            .map(|v| v.as_slice())
+                    };
+                    if let Some(inls) = cell {
+                        let style = if r == 0 {
+                            InlineStyle {
+                                bold: true,
+                                ..copy_style(base)
+                            }
+                        } else {
+                            copy_style(base)
+                        };
+                        let mut job = LayoutJob::default();
+                        inlines_job(inls, &style, pal, &mut job, spell_ref);
+                        job.wrap.max_width = (col_w - 2.0 * CELL_PAD_X - 2.0).max(24.0);
+                        let g = ui.fonts(|f| f.layout_job(job));
+                        max_h = max_h.max(g.size().y);
+                        new_galleys.push(Some(g));
+                    } else {
+                        new_galleys.push(None);
+                    }
+                }
+                let min_h = fs * line_h.max(1.2) + 2.0 * CELL_PAD_Y + 2.0;
+                new_heights.push((max_h + 2.0 * CELL_PAD_Y).max(min_h));
+            }
+            let entry = self.table_caches.entry(id).or_default();
+            entry.laid_out = true;
+            entry.l_fs_bits = fs_bits;
+            entry.l_theme = theme_idx;
+            entry.l_row_count = rows.len() + 1;
+            entry.l_widths_q = widths_q;
+            entry.galleys = new_galleys;
+            entry.row_heights = new_heights;
+        }
+        let (galleys, row_heights) = match self.table_caches.get(&id) {
+            Some(c) => (c.galleys.clone(), c.row_heights.clone()),
+            None => (
+                Vec::new(),
+                vec![table_h_est / (rows.len() + 1) as f32; rows.len() + 1],
+            ),
+        };
+        let table_h: f32 = row_heights.iter().sum();
+
+        // 4. 横向滚动 + 自绘 + 交互热区
+        let stripe_bg = ui.visuals().faint_bg_color;
+        let zh = self.lang == Lang::Zh;
+        let total_w_draw = total_w.max(1.0);
+        let table_h_draw = table_h.max(1.0);
+
+        let mut col_deltas: Vec<(usize, f32)> = Vec::new();
+        let mut fit_col: Option<usize> = None;
+        let mut total_dx: f32 = 0.0;
+        let mut is_custom_out = is_custom;
+
+        let mut col_starts: Vec<f32> = Vec::with_capacity(n_cols + 1);
+        col_starts.push(0.0);
+        for &w in &widths {
+            let next = col_starts.last().copied().unwrap_or(0.0) + w;
+            col_starts.push(next);
+        }
+
+        let out = ScrollArea::horizontal()
+            .id_salt(("tbl-hscroll", id))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.set_min_width(total_w_draw);
+                let (tbl_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(total_w_draw, table_h_draw),
+                    egui::Sense::hover(),
+                );
+                let origin = tbl_rect.min;
+                let painter = ui.painter();
+                let stroke = egui::Stroke::new(1.0_f32, pal.border);
+                let header_h = row_heights.first().copied().unwrap_or(32.0);
+
+                // 行背景
+                painter.rect_filled(
+                    egui::Rect::from_min_size(origin, egui::vec2(total_w, header_h)),
+                    0.0,
+                    pal.code_bg,
+                );
+                let mut y_acc = origin.y + header_h;
+                for (ri, &rh) in row_heights.iter().enumerate().skip(1) {
+                    if ri % 2 == 0 {
+                        painter.rect_filled(
+                            egui::Rect::from_min_size(
+                                egui::pos2(origin.x, y_acc),
+                                egui::vec2(total_w, rh),
+                            ),
+                            0.0,
+                            stripe_bg,
+                        );
+                    }
+                    y_acc += rh;
+                }
+
+                // 文字（带列内裁剪防溢出串列，按 aligns 对齐）
+                for r in 0..=rows.len() {
+                    let row_top = origin.y + row_heights[..r].iter().sum::<f32>();
+                    let rh = row_heights.get(r).copied().unwrap_or(header_h);
+                    for c in 0..n_cols {
+                        let Some(Some(g)) = galleys.get(r * n_cols + c) else {
+                            continue;
+                        };
+                        let inner_left = origin.x + col_starts[c] + CELL_PAD_X;
+                        let inner_w = (widths[c] - 2.0 * CELL_PAD_X).max(1.0);
+                        let align = aligns.get(c).copied().unwrap_or(Align::None);
+                        let dx = match align {
+                            Align::Center => ((inner_w - g.size().x) * 0.5).max(0.0),
+                            Align::Right => (inner_w - g.size().x).max(0.0),
+                            _ => 0.0,
+                        };
+                        let pos = egui::pos2(inner_left + dx, row_top + CELL_PAD_Y);
+                        let clip = egui::Rect::from_min_max(
+                            egui::pos2(origin.x + col_starts[c], row_top),
+                            egui::pos2(origin.x + col_starts[c + 1], row_top + rh),
+                        );
+                        painter
+                            .with_clip_rect(clip)
+                            .galley(pos, g.clone(), pal.text);
+                    }
+                }
+
+                // 网格线（外框 + 内框）
+                for &yoff in row_heights
+                    .iter()
+                    .scan(0.0_f32, |acc, &h| {
+                        *acc += h;
+                        Some(*acc)
+                    })
+                    .collect::<Vec<f32>>()
+                    .iter()
+                {
+                    let y = origin.y + yoff;
+                    painter.line_segment(
+                        [egui::pos2(origin.x, y), egui::pos2(origin.x + total_w, y)],
+                        stroke,
+                    );
+                }
+                for &xoff in &col_starts {
+                    let x = origin.x + xoff;
+                    painter.line_segment(
+                        [egui::pos2(x, origin.y), egui::pos2(x, origin.y + table_h)],
+                        stroke,
+                    );
+                }
+
+                let clip = ui.clip_rect();
+
+                // 列分隔线热区（拖动调本列宽，双击自适应）
+                for c in 0..n_cols.saturating_sub(1) {
+                    let bx = origin.x + col_starts[c + 1];
+                    let raw_hit = egui::Rect::from_min_max(
+                        egui::pos2(bx - 4.0, origin.y),
+                        egui::pos2(bx + 4.0, origin.y + table_h),
+                    );
+                    let hit = raw_hit.intersect(clip);
+                    if hit.width() <= 0.0 || hit.height() <= 0.0 {
+                        continue;
+                    }
+                    let resp =
+                        ui.interact(hit, id.with(("col-sep", c)), egui::Sense::click_and_drag());
+                    if resp.double_clicked() {
+                        fit_col = Some(c);
+                    } else if resp.dragged() {
+                        let dx = ui.input(|i| i.pointer.delta().x);
+                        if dx.abs() > 0.0 {
+                            col_deltas.push((c, dx));
+                        }
+                    }
+                    if resp.hovered() || resp.dragged() {
+                        painter.line_segment(
+                            [egui::pos2(bx, origin.y), egui::pos2(bx, origin.y + table_h)],
+                            egui::Stroke::new(2.0_f32, pal.accent),
+                        );
+                    }
+                    let tip = if zh {
+                        "拖动调整列宽（仅视图）· 双击自适应列宽"
+                    } else {
+                        "Drag to resize column (view only) · Double-click to fit"
+                    };
+                    resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+                        .on_hover_text(tip);
+                }
+
+                // 表格右边缘把手：拖动按比例调整整表总宽
+                let right_raw = egui::Rect::from_min_max(
+                    egui::pos2(tbl_rect.right() - 3.0, origin.y),
+                    egui::pos2(tbl_rect.right() + 5.0, origin.y + table_h),
+                );
+                let right_hit = right_raw.intersect(clip);
+                if right_hit.width() > 0.0 && right_hit.height() > 0.0 {
+                    let resp =
+                        ui.interact(right_hit, id.with("tbl-right-edge"), egui::Sense::drag());
+                    if resp.dragged() {
+                        let dx = ui.input(|i| i.pointer.delta().x);
+                        if dx.abs() > 0.0 {
+                            total_dx += dx;
+                        }
+                    }
+                    if resp.hovered() || resp.dragged() {
+                        painter.line_segment(
+                            [
+                                egui::pos2(tbl_rect.right(), origin.y),
+                                egui::pos2(tbl_rect.right(), origin.y + table_h),
+                            ],
+                            egui::Stroke::new(3.0_f32, pal.accent),
+                        );
+                    }
+                    let tip = if zh {
+                        "拖动调整表格总宽（按比例伸缩各列，仅视图不改文件）"
+                    } else {
+                        "Drag to resize total table width (proportional, view only)"
+                    };
+                    resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+                        .on_hover_text(tip);
+                }
+
+                // 视口右下角把手（宽表右边缘在屏外时也能随时拖总宽）
+                let vis_right = clip.right().min(tbl_rect.left() + avail_w);
+                if vis_right > tbl_rect.left() + 60.0 {
+                    let grip_rect = egui::Rect::from_min_size(
+                        egui::pos2(vis_right - 18.0, tbl_rect.bottom() - 18.0),
+                        egui::vec2(16.0, 16.0),
+                    );
+                    let resp = ui.interact(grip_rect, id.with("tbl-grip"), egui::Sense::drag());
+                    let bg = if resp.hovered() || resp.dragged() {
+                        pal.accent
+                    } else {
+                        pal.border
+                    };
+                    let fill = Color32::from_rgba_unmultiplied(
+                        pal.panel.r(),
+                        pal.panel.g(),
+                        pal.panel.b(),
+                        235,
+                    );
+                    painter.rect_filled(grip_rect, 2.0, fill);
+                    // 右下斜纹把手
+                    for k in 0..3 {
+                        let off = 3.0 + k as f32 * 4.0;
+                        let p1 = egui::pos2(grip_rect.right() - off, grip_rect.top() + 2.0);
+                        let p2 = egui::pos2(grip_rect.left() + 2.0, grip_rect.bottom() - off);
+                        painter.line_segment([p1, p2], egui::Stroke::new(1.4_f32, bg));
+                    }
+                    if resp.dragged() {
+                        let dx = ui.input(|i| i.pointer.delta().x);
+                        if dx.abs() > 0.0 {
+                            total_dx += dx;
+                        }
+                    }
+                    let tip = if zh {
+                        "拖动调整表格总宽（仅视图）"
+                    } else {
+                        "Drag to resize total table width (view only)"
+                    };
+                    resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+                        .on_hover_text(tip);
+                }
+
+                tbl_rect
+            });
+
+        let tbl_rect = out.inner;
+        if !col_deltas.is_empty() || fit_col.is_some() || total_dx.abs() > 0.0 {
+            for (c, dx) in col_deltas {
+                table_view::resize_col(&mut widths, c, dx, min_w);
+            }
+            if let Some(c) = fit_col {
+                if let Some(w) = table_view::fit_col_width(&natural, c, min_w) {
+                    widths[c] = w;
+                }
+            }
+            if total_dx.abs() > 0.0 {
+                table_view::resize_total(&mut widths, total_dx, min_w);
+            }
+            is_custom_out = true;
+            ui.ctx().request_repaint();
+        }
+        if is_custom_out {
+            self.table_widths.insert(id, widths.clone());
+        } else {
+            self.table_widths.remove(&id);
+        }
+
+        TableRenderInfo {
+            rect: tbl_rect,
+            widths,
+        }
+    }
+
     fn render_block(&mut self, ui: &mut egui::Ui, block: &Block, base_dir: Option<&Path>, top_idx: Option<usize>) -> bool {
         let s = strings(self.lang);
         let pal = self.pal();
@@ -2013,48 +2525,13 @@ impl App {
                     });
                 }
             }
-            Block::Table { head, rows, .. } => {
-                egui::Grid::new(ui.id().with("tbl"))
-                    .striped(true)
-                    .show(ui, |ui| {
-                        for cell in head {
-                            let mut job = LayoutJob::default();
-                            inlines_job(
-                                cell,
-                                &InlineStyle {
-                                    bold: true,
-                                    ..copy_style(&base)
-                                },
-                                pal,
-                                &mut job,
-                                if self.spell_enabled && !self.spell_no_underline {
-                                    Some(&self.spell)
-                                } else {
-                                    None
-                                },
-                            );
-                            ui.add(egui::Label::new(job).wrap());
-                        }
-                        ui.end_row();
-                        for row in rows {
-                            for cell in row {
-                                let mut job = LayoutJob::default();
-                                inlines_job(
-                                    cell,
-                                    &base,
-                                    pal,
-                                    &mut job,
-                                    if self.spell_enabled && !self.spell_no_underline {
-                                        Some(&self.spell)
-                                    } else {
-                                        None
-                                    },
-                                );
-                                ui.add(egui::Label::new(job).wrap());
-                            }
-                            ui.end_row();
-                        }
-                    });
+            Block::Table {
+                head,
+                aligns,
+                rows,
+            } => {
+                let tbl_id = self.table_view_id(head, rows, top_idx);
+                self.render_table(ui, tbl_id, head, aligns, rows, &base, pal, fs);
             }
             Block::Rule => {
                 ui.separator();
@@ -5640,5 +6117,181 @@ mod reading_drag_tests {
         assert_eq!(app.editing_block, Some(1), "双击仍应进入该块编辑");
         assert!(app.reading_cursor.is_none());
         assert!(!app.reading_drag_active);
+    }
+}
+
+#[cfg(test)]
+mod table_drag_tests {
+    use super::*;
+
+    fn raw_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn move_ev(p: egui::Pos2) -> egui::Event {
+        egui::Event::PointerMoved(p)
+    }
+
+    fn btn_ev(p: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn app_with_table(src: &str) -> App {
+        let mut app = App::new(Vec::new(), None);
+        app.auto_save = false;
+        app.mode = Mode::Wysiwyg;
+        app.tabs = vec![Tab::new(None, src.to_string())];
+        app.active = 0;
+        app
+    }
+
+    fn run_table_frame(
+        app: &mut App,
+        ctx: &egui::Context,
+        view_w: f32,
+        events: Vec<egui::Event>,
+    ) -> (egui::Rect, Vec<f32>) {
+        let mut input = raw_input();
+        input.events = events;
+        let mut out = None;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(view_w);
+                    let block = app.tabs[0].doc.blocks[0].clone();
+                    if let Block::Table { head, aligns, rows } = &block {
+                        let pal = app.pal();
+                        let fs = app.font_size;
+                        let base = InlineStyle {
+                            size: fs,
+                            line_height: app.line_height,
+                            bold: false,
+                            italic: false,
+                            color: pal.text,
+                            mono: false,
+                            strike: false,
+                            underline: false,
+                            spell_bad: false,
+                        };
+                        let tid = app.table_view_id(head, rows, Some(0));
+                        let info = app.render_table(ui, tid, head, aligns, rows, &base, pal, fs);
+                        out = Some((info.rect, info.widths));
+                    }
+                });
+            });
+        });
+        out.expect("block 0 must be a table")
+    }
+
+    #[test]
+    fn narrow_table_fills_view_and_wide_table_never_squeezes() {
+        let mut app = app_with_table("| A | B | C |\n| --- | --- | --- |\n| 1 | 2 | 3 |\n");
+        let ctx = egui::Context::default();
+        let (_, w) = run_table_frame(&mut app, &ctx, 760.0, vec![]);
+        let sum: f32 = w.iter().sum();
+        assert!((sum - 758.0).abs() < 2.0, "窄表应铺满横向空间: {sum}");
+
+        // 4 列长文本在 760 宽视图里应全部可见（每列 >= 舒适宽），无需横滚
+        let long = "这是一段相当长的中文说明文字用来撑开自然列宽避免被压缩";
+        let wide_src = format!(
+            "| {long} | {long} | {long} | {long} |\n| --- | --- | --- | --- |\n| {long} | {long} | {long} | {long} |\n"
+        );
+        let mut app2 = app_with_table(&wide_src);
+        let ctx2 = egui::Context::default();
+        let (_, w2) = run_table_frame(&mut app2, &ctx2, 760.0, vec![]);
+        let sum2: f32 = w2.iter().sum();
+        let comfort = table_view::comfort_col_width(app2.font_size);
+        assert!((sum2 - 758.0).abs() < 3.0, "4 列长文本应收进视图: {sum2}");
+        assert!(w2.iter().all(|&x| x >= comfort - 0.5), "每列不小于舒适宽: {w2:?}");
+
+        // 12 列超宽表保不住舒适宽时才横向滚动，且不低于最小列宽
+        let cols = std::iter::repeat(long).take(12).collect::<Vec<_>>().join(" | ");
+        let seps = std::iter::repeat("---").take(12).collect::<Vec<_>>().join(" | ");
+        let ultra_src = format!("| {cols} |\n| {seps} |\n");
+        let mut app3 = app_with_table(&ultra_src);
+        let ctx3 = egui::Context::default();
+        let (_, w3) = run_table_frame(&mut app3, &ctx3, 760.0, vec![]);
+        let min_w = table_view::min_col_width(app3.font_size);
+        assert!(w3.iter().sum::<f32>() > 760.0, "12 列超宽表应横向滚动: {}", w3.iter().sum::<f32>());
+        assert!(w3.iter().all(|&x| x >= min_w));
+    }
+
+    #[test]
+    fn col_separator_drag_changes_only_col_and_never_touches_source() {
+        let src = "| 名称 | 说明 | 数值 |\n| --- | --- | --- |\n| alpha | beta | 1 |\n| gamma | delta | 2 |\n";
+        let mut app = app_with_table(src);
+        let ctx = egui::Context::default();
+        let (rect, w0) = run_table_frame(&mut app, &ctx, 760.0, vec![]);
+        assert!(app.table_widths.is_empty(), "未手动调整前不写手动宽度表");
+
+        let p = egui::pos2(rect.left() + w0[0], rect.top() + 12.0);
+        let p2 = egui::pos2(p.x + 60.0, p.y);
+        run_table_frame(&mut app, &ctx, 760.0, vec![move_ev(p)]);
+        run_table_frame(&mut app, &ctx, 760.0, vec![btn_ev(p, true)]);
+        run_table_frame(&mut app, &ctx, 760.0, vec![move_ev(p2)]);
+        run_table_frame(&mut app, &ctx, 760.0, vec![btn_ev(p2, false)]);
+        let (_, w1) = run_table_frame(&mut app, &ctx, 760.0, vec![]);
+
+        assert!(
+            (w1[0] - w0[0] - 60.0).abs() < 2.0,
+            "第 0 列应增加约 60px: {w0:?} -> {w1:?}"
+        );
+        assert!(
+            (w1[1] - w0[1]).abs() < 0.5,
+            "拖列线不影响相邻列: {w0:?} -> {w1:?}"
+        );
+        assert!(!app.table_widths.is_empty(), "手动调整后记录视图列宽");
+        assert_eq!(app.tabs[0].source, src, "拖列宽绝不能改源文件内容");
+        assert!(!app.tabs[0].dirty, "拖列宽绝不能标 dirty");
+        assert_eq!(app.tabs[0].rev, 0, "拖列宽绝不能递增 rev");
+        assert!(app.editing_block.is_none());
+        assert!(!app.reading_drag_active);
+    }
+
+    #[test]
+    fn min_col_width_floor_and_total_width_grip_work() {
+        let src = "| 第一列标题 | 第二列标题 | 第三列标题 |\n| --- | --- | --- |\n| 内容甲 | 内容乙 | 内容丙 |\n";
+        let mut app = app_with_table(src);
+        let ctx = egui::Context::default();
+        let (rect, w0) = run_table_frame(&mut app, &ctx, 760.0, vec![]);
+        let min_w = table_view::min_col_width(app.font_size);
+
+        // 大幅向左拖第 0 列分隔线：不低于最小列宽
+        let p = egui::pos2(rect.left() + w0[0], rect.top() + 10.0);
+        let far = egui::pos2(p.x - 3000.0, p.y);
+        run_table_frame(&mut app, &ctx, 760.0, vec![move_ev(p)]);
+        run_table_frame(&mut app, &ctx, 760.0, vec![btn_ev(p, true)]);
+        run_table_frame(&mut app, &ctx, 760.0, vec![move_ev(far)]);
+        run_table_frame(&mut app, &ctx, 760.0, vec![btn_ev(far, false)]);
+        let (rect_after, w1) = run_table_frame(&mut app, &ctx, 760.0, vec![]);
+        assert!(w1[0] >= min_w - 0.01, "列宽不能小于最小列宽: {w1:?}");
+
+        // 拖表格右边缘把手：整表总宽按比例增加约 200px
+        let sum_before: f32 = w1.iter().sum();
+        let rp = egui::pos2(rect_after.right(), rect_after.top() + 20.0);
+        let rp2 = egui::pos2(rp.x + 200.0, rp.y);
+        run_table_frame(&mut app, &ctx, 760.0, vec![move_ev(rp)]);
+        run_table_frame(&mut app, &ctx, 760.0, vec![btn_ev(rp, true)]);
+        run_table_frame(&mut app, &ctx, 760.0, vec![move_ev(rp2)]);
+        run_table_frame(&mut app, &ctx, 760.0, vec![btn_ev(rp2, false)]);
+        let (_, w2) = run_table_frame(&mut app, &ctx, 760.0, vec![]);
+        let sum_after: f32 = w2.iter().sum();
+        assert!(
+            (sum_after - sum_before - 200.0).abs() < 3.0,
+            "拖右边缘应调整整表总宽: {sum_before} -> {sum_after}"
+        );
+        assert_eq!(app.tabs[0].source, src);
+        assert!(!app.tabs[0].dirty);
     }
 }
